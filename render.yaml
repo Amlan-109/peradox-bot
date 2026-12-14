@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: peradox-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt && playwright install --with-deps chromium
+    startCommand: python main.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: BOT_TOKEN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: BOT_NAME
+        value: "Peradox"
+      - key: ADMIN_CONTACT
+        value: "@amlan110"
+      - key: ADMIN_USERNAMES
+        value: "amlan110"
+      - key: ADMIN_IDS
+        value: "6312227787"
+      - key: FREE_TRIAL_LIMIT
+        value: "5"
+      - key: WEEKLY_PLAN_PRICE_LABEL
+        value: "$10 USDT / Weekly"
+      - key: SMS_PROVIDER
+        value: "sandbox"
+      - key: REQUIRE_OPT_IN
+        value: "true"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "30"

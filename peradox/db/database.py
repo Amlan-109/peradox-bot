@@ -1,0 +1,318 @@
+"""Async SQLite & PostgreSQL database manager with unified query adapter."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Sequence
+import aiosqlite
+
+
+SQLITE_SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    full_name TEXT,
+    language TEXT NOT NULL DEFAULT 'en',
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    preferred_channel TEXT NOT NULL DEFAULT 'sms',
+    trial_used INTEGER NOT NULL DEFAULT 0,
+    bonus_credits INTEGER NOT NULL DEFAULT 0,
+    total_sent INTEGER NOT NULL DEFAULT 0,
+    total_failed INTEGER NOT NULL DEFAULT 0,
+    active_key TEXT,
+    is_banned INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_code TEXT PRIMARY KEY,
+    plan_name TEXT NOT NULL,
+    duration_days INTEGER NOT NULL,
+    quota_limit INTEGER,
+    quota_used INTEGER NOT NULL DEFAULT 0,
+    is_revoked INTEGER NOT NULL DEFAULT 0,
+    created_by INTEGER,
+    redeemed_by INTEGER,
+    redeemed_at TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (redeemed_by) REFERENCES users(user_id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS contacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id INTEGER NOT NULL,
+    phone_e164 TEXT NOT NULL,
+    label TEXT,
+    consent_status TEXT NOT NULL DEFAULT 'opted_in',
+    consent_source TEXT NOT NULL DEFAULT 'manual_opt_in',
+    consented_at TEXT NOT NULL,
+    opted_out_at TEXT,
+    UNIQUE(owner_user_id, phone_e164),
+    FOREIGN KEY (owner_user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS message_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    recipient TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    body_preview TEXT NOT NULL,
+    status TEXT NOT NULL,
+    provider_message_id TEXT,
+    error_message TEXT,
+    batch_id TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS otp_challenges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    recipient TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    status TEXT NOT NULL DEFAULT 'pending',
+    expires_at TEXT NOT NULL,
+    verified_at TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS payment_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    plan_name TEXT NOT NULL,
+    amount_label TEXT NOT NULL,
+    tx_reference TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    issued_key TEXT,
+    reviewed_by INTEGER,
+    reviewed_at TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_owner_phone
+    ON contacts(owner_user_id, phone_e164);
+
+CREATE INDEX IF NOT EXISTS idx_logs_user_created
+    ON message_logs(user_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_logs_batch
+    ON message_logs(batch_id);
+
+CREATE INDEX IF NOT EXISTS idx_otp_user_recipient
+    ON otp_challenges(user_id, recipient, status);
+"""
+
+
+POSTGRES_SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        user_id BIGINT PRIMARY KEY,
+        username TEXT,
+        full_name TEXT,
+        language TEXT NOT NULL DEFAULT 'en',
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        preferred_channel TEXT NOT NULL DEFAULT 'sms',
+        trial_used INTEGER NOT NULL DEFAULT 0,
+        bonus_credits INTEGER NOT NULL DEFAULT 0,
+        total_sent INTEGER NOT NULL DEFAULT 0,
+        total_failed INTEGER NOT NULL DEFAULT 0,
+        active_key TEXT,
+        is_banned INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS api_keys (
+        key_code TEXT PRIMARY KEY,
+        plan_name TEXT NOT NULL,
+        duration_days INTEGER NOT NULL,
+        quota_limit INTEGER,
+        quota_used INTEGER NOT NULL DEFAULT 0,
+        is_revoked INTEGER NOT NULL DEFAULT 0,
+        created_by BIGINT,
+        redeemed_by BIGINT REFERENCES users(user_id) ON DELETE SET NULL,
+        redeemed_at TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS contacts (
+        id BIGSERIAL PRIMARY KEY,
+        owner_user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        phone_e164 TEXT NOT NULL,
+        label TEXT,
+        consent_status TEXT NOT NULL DEFAULT 'opted_in',
+        consent_source TEXT NOT NULL DEFAULT 'manual_opt_in',
+        consented_at TEXT NOT NULL,
+        opted_out_at TEXT,
+        UNIQUE(owner_user_id, phone_e164)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS message_logs (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        recipient TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        body_preview TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider_message_id TEXT,
+        error_message TEXT,
+        batch_id TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS otp_challenges (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        recipient TEXT NOT NULL,
+        code_hash TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        status TEXT NOT NULL DEFAULT 'pending',
+        expires_at TEXT NOT NULL,
+        verified_at TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS payment_requests (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        plan_name TEXT NOT NULL,
+        amount_label TEXT NOT NULL,
+        tx_reference TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        issued_key TEXT,
+        reviewed_by BIGINT,
+        reviewed_at TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_contacts_owner_phone ON contacts(owner_user_id, phone_e164)",
+    "CREATE INDEX IF NOT EXISTS idx_logs_user_created ON message_logs(user_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_logs_batch ON message_logs(batch_id)",
+    "CREATE INDEX IF NOT EXISTS idx_otp_user_recipient ON otp_challenges(user_id, recipient, status)",
+]
+
+
+def _translate_placeholders(sql: str) -> str:
+    """Translate SQLite `?` positional placeholders to PostgreSQL `%s`."""
+    return sql.replace("?", "%s")
+
+
+class DBConnection:
+    """Unified async connection wrapper over aiosqlite or psycopg."""
+
+    def __init__(self, backend: str, raw_conn: Any) -> None:
+        self.backend = backend
+        self.raw_conn = raw_conn
+
+    async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        if self.backend == "postgres":
+            cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
+            return int(cur.rowcount or 0)
+        cur = await self.raw_conn.execute(sql, tuple(params))
+        return int(cur.rowcount or 0)
+
+    async def insert_returning_id(self, sql: str, params: Sequence[Any] = ()) -> int:
+        if self.backend == "postgres":
+            pg_sql = _translate_placeholders(sql).rstrip().rstrip(";") + " RETURNING id"
+            cur = await self.raw_conn.execute(pg_sql, tuple(params))
+            row = await cur.fetchone()
+            assert row is not None
+            return int(row["id"])
+        cur = await self.raw_conn.execute(sql, tuple(params))
+        assert cur.lastrowid is not None
+        return int(cur.lastrowid)
+
+    async def fetchone(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
+        if self.backend == "postgres":
+            cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
+            row = await cur.fetchone()
+            return dict(row) if row is not None else None
+        async with self.raw_conn.execute(sql, tuple(params)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row is not None else None
+
+    async def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        if self.backend == "postgres":
+            cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+        async with self.raw_conn.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def commit(self) -> None:
+        await self.raw_conn.commit()
+
+    async def close(self) -> None:
+        await self.raw_conn.close()
+
+
+class Database:
+    """Async database lifecycle manager (PostgreSQL when database_url is set, else SQLite)."""
+
+    def __init__(self, db_path: str | Path, database_url: str = "") -> None:
+        self.db_path = Path(db_path)
+        self.database_url = database_url.strip()
+        self._wrapper: DBConnection | None = None
+
+    @property
+    def backend_name(self) -> str:
+        return "postgres" if self.database_url else "sqlite"
+
+    async def connect(self) -> DBConnection:
+        if self._wrapper is not None:
+            return self._wrapper
+
+        if self.database_url:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            raw = await psycopg.AsyncConnection.connect(
+                self.database_url,
+                row_factory=dict_row,
+                autocommit=False,
+            )
+            for stmt in POSTGRES_SCHEMA_STATEMENTS:
+                await raw.execute(stmt)
+            await raw.commit()
+            self._wrapper = DBConnection("postgres", raw)
+            return self._wrapper
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_sqlite = await aiosqlite.connect(str(self.db_path))
+        raw_sqlite.row_factory = aiosqlite.Row
+        await raw_sqlite.executescript(SQLITE_SCHEMA_SQL)
+        await raw_sqlite.commit()
+        self._wrapper = DBConnection("sqlite", raw_sqlite)
+        return self._wrapper
+
+    @property
+    def conn(self) -> DBConnection:
+        if self._wrapper is None:
+            raise RuntimeError("Database is not connected. Call connect() first.")
+        return self._wrapper
+
+    async def close(self) -> None:
+        if self._wrapper is not None:
+            await self._wrapper.close()
+            self._wrapper = None

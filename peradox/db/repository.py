@@ -1,0 +1,439 @@
+"""Data access layer for Peradox (works on both SQLite and PostgreSQL)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from peradox.db.database import DBConnection
+
+
+def utcnow() -> datetime:
+    """Return current UTC datetime."""
+    return datetime.now(timezone.utc)
+
+
+def utcnow_iso() -> str:
+    """Return ISO-8601 UTC timestamp string."""
+    return utcnow().isoformat()
+
+
+class PeradoxRepository:
+    """Async repository encapsulating all database operations."""
+
+    def __init__(self, conn: DBConnection) -> None:
+        self.conn = conn
+
+    # ------------------------------------------------------------------
+    # Users
+    # ------------------------------------------------------------------
+    async def upsert_user(
+        self,
+        user_id: int,
+        username: str | None = None,
+        full_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Create user record if missing or refresh profile metadata."""
+        now = utcnow_iso()
+        await self.conn.execute(
+            """
+            INSERT INTO users (user_id, username, full_name, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = COALESCE(excluded.username, users.username),
+                full_name = COALESCE(excluded.full_name, users.full_name),
+                updated_at = excluded.updated_at
+            """,
+            (user_id, username, full_name, now, now),
+        )
+        await self.conn.commit()
+        user = await self.get_user(user_id)
+        assert user is not None
+        return user
+
+    async def get_user(self, user_id: int) -> dict[str, Any] | None:
+        return await self.conn.fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
+
+    async def set_user_language(self, user_id: int, language: str) -> None:
+        await self.conn.execute(
+            "UPDATE users SET language = ?, updated_at = ? WHERE user_id = ?",
+            (language, utcnow_iso(), user_id),
+        )
+        await self.conn.commit()
+
+    async def set_user_timezone(self, user_id: int, tz_name: str) -> None:
+        await self.conn.execute(
+            "UPDATE users SET timezone = ?, updated_at = ? WHERE user_id = ?",
+            (tz_name, utcnow_iso(), user_id),
+        )
+        await self.conn.commit()
+
+    async def set_user_channel(self, user_id: int, channel: str) -> None:
+        await self.conn.execute(
+            "UPDATE users SET preferred_channel = ?, updated_at = ? WHERE user_id = ?",
+            (channel, utcnow_iso(), user_id),
+        )
+        await self.conn.commit()
+
+    async def set_user_banned(self, user_id: int, banned: bool) -> None:
+        await self.conn.execute(
+            "UPDATE users SET is_banned = ?, updated_at = ? WHERE user_id = ?",
+            (1 if banned else 0, utcnow_iso(), user_id),
+        )
+        await self.conn.commit()
+
+    async def add_bonus_credits(self, user_id: int, amount: int) -> None:
+        await self.conn.execute(
+            "UPDATE users SET bonus_credits = GREATEST(0, bonus_credits + ?), updated_at = ? WHERE user_id = ?"
+            if self.conn.backend == "postgres"
+            else "UPDATE users SET bonus_credits = MAX(0, bonus_credits + ?), updated_at = ? WHERE user_id = ?",
+            (amount, utcnow_iso(), user_id),
+        )
+        await self.conn.commit()
+
+    async def increment_user_delivery(self, user_id: int, success: bool) -> None:
+        col = "total_sent" if success else "total_failed"
+        await self.conn.execute(
+            f"UPDATE users SET {col} = {col} + 1, updated_at = ? WHERE user_id = ?",
+            (utcnow_iso(), user_id),
+        )
+        await self.conn.commit()
+
+    async def list_all_users(self, limit: int = 500) -> list[dict[str, Any]]:
+        return await self.conn.fetchall(
+            "SELECT * FROM users ORDER BY created_at DESC LIMIT ?", (limit,)
+        )
+
+    # ------------------------------------------------------------------
+    # API Keys & Subscriptions
+    # ------------------------------------------------------------------
+    async def create_api_key(
+        self,
+        key_code: str,
+        plan_name: str,
+        duration_days: int,
+        quota_limit: int | None,
+        created_by: int | None,
+    ) -> dict[str, Any]:
+        now = utcnow_iso()
+        await self.conn.execute(
+            """
+            INSERT INTO api_keys (
+                key_code, plan_name, duration_days, quota_limit, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (key_code, plan_name, duration_days, quota_limit, created_by, now),
+        )
+        await self.conn.commit()
+        key = await self.get_api_key(key_code)
+        assert key is not None
+        return key
+
+    async def get_api_key(self, key_code: str) -> dict[str, Any] | None:
+        return await self.conn.fetchone(
+            "SELECT * FROM api_keys WHERE key_code = ?", (key_code.strip(),)
+        )
+
+    async def activate_api_key(
+        self, key_code: str, user_id: int, expires_at_iso: str
+    ) -> None:
+        now = utcnow_iso()
+        await self.conn.execute(
+            """
+            UPDATE api_keys
+            SET redeemed_by = ?, redeemed_at = ?, expires_at = ?
+            WHERE key_code = ?
+            """,
+            (user_id, now, expires_at_iso, key_code),
+        )
+        await self.conn.execute(
+            "UPDATE users SET active_key = ?, updated_at = ? WHERE user_id = ?",
+            (key_code, now, user_id),
+        )
+        await self.conn.commit()
+
+    async def revoke_api_key(self, key_code: str) -> bool:
+        count = await self.conn.execute(
+            "UPDATE api_keys SET is_revoked = 1 WHERE key_code = ?", (key_code.strip(),)
+        )
+        await self.conn.execute(
+            "UPDATE users SET active_key = NULL, updated_at = ? WHERE active_key = ?",
+            (utcnow_iso(), key_code.strip()),
+        )
+        await self.conn.commit()
+        return count > 0
+
+    async def consume_quota(
+        self, user_id: int, source: str, key_code: str | None = None
+    ) -> None:
+        now = utcnow_iso()
+        if source == "api_key" and key_code:
+            await self.conn.execute(
+                "UPDATE api_keys SET quota_used = quota_used + 1 WHERE key_code = ?",
+                (key_code,),
+            )
+        elif source == "bonus":
+            fn = "GREATEST" if self.conn.backend == "postgres" else "MAX"
+            await self.conn.execute(
+                f"UPDATE users SET bonus_credits = {fn}(0, bonus_credits - 1), updated_at = ? WHERE user_id = ?",
+                (now, user_id),
+            )
+        else:
+            await self.conn.execute(
+                "UPDATE users SET trial_used = trial_used + 1, updated_at = ? WHERE user_id = ?",
+                (now, user_id),
+            )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Payment Requests
+    # ------------------------------------------------------------------
+    async def create_payment_request(
+        self,
+        user_id: int,
+        plan_name: str,
+        amount_label: str,
+        tx_reference: str,
+    ) -> dict[str, Any]:
+        now = utcnow_iso()
+        req_id = await self.conn.insert_returning_id(
+            """
+            INSERT INTO payment_requests (user_id, plan_name, amount_label, tx_reference, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user_id, plan_name, amount_label, tx_reference.strip(), now),
+        )
+        await self.conn.commit()
+        req = await self.get_payment_request(req_id)
+        assert req is not None
+        return req
+
+    async def get_payment_request(self, request_id: int) -> dict[str, Any] | None:
+        return await self.conn.fetchone(
+            "SELECT * FROM payment_requests WHERE id = ?", (request_id,)
+        )
+
+    async def resolve_payment_request(
+        self,
+        request_id: int,
+        status: str,
+        reviewed_by: int,
+        issued_key: str | None = None,
+    ) -> None:
+        await self.conn.execute(
+            """
+            UPDATE payment_requests
+            SET status = ?, reviewed_by = ?, reviewed_at = ?, issued_key = ?
+            WHERE id = ?
+            """,
+            (status, reviewed_by, utcnow_iso(), issued_key, request_id),
+        )
+        await self.conn.commit()
+
+    async def list_pending_payments(self, limit: int = 20) -> list[dict[str, Any]]:
+        return await self.conn.fetchall(
+            "SELECT * FROM payment_requests WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?",
+            (limit,),
+        )
+
+    # ------------------------------------------------------------------
+    # Opt-in Contacts
+    # ------------------------------------------------------------------
+    async def upsert_contact(
+        self,
+        owner_user_id: int,
+        phone_e164: str,
+        label: str | None = None,
+        consent_source: str = "manual_opt_in",
+    ) -> dict[str, Any]:
+        now = utcnow_iso()
+        await self.conn.execute(
+            """
+            INSERT INTO contacts (
+                owner_user_id, phone_e164, label, consent_status, consent_source, consented_at, opted_out_at
+            ) VALUES (?, ?, ?, 'opted_in', ?, ?, NULL)
+            ON CONFLICT(owner_user_id, phone_e164) DO UPDATE SET
+                label = COALESCE(excluded.label, contacts.label),
+                consent_status = 'opted_in',
+                consent_source = excluded.consent_source,
+                consented_at = excluded.consented_at,
+                opted_out_at = NULL
+            """,
+            (owner_user_id, phone_e164, label, consent_source, now),
+        )
+        await self.conn.commit()
+        contact = await self.get_contact(owner_user_id, phone_e164)
+        assert contact is not None
+        return contact
+
+    async def opt_out_contact(self, owner_user_id: int, phone_e164: str) -> bool:
+        count = await self.conn.execute(
+            """
+            UPDATE contacts
+            SET consent_status = 'opted_out', opted_out_at = ?
+            WHERE owner_user_id = ? AND phone_e164 = ?
+            """,
+            (utcnow_iso(), owner_user_id, phone_e164),
+        )
+        await self.conn.commit()
+        return count > 0
+
+    async def get_contact(
+        self, owner_user_id: int, phone_e164: str
+    ) -> dict[str, Any] | None:
+        return await self.conn.fetchone(
+            "SELECT * FROM contacts WHERE owner_user_id = ? AND phone_e164 = ?",
+            (owner_user_id, phone_e164),
+        )
+
+    async def list_contacts(
+        self, owner_user_id: int, status: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        if status:
+            return await self.conn.fetchall(
+                """
+                SELECT * FROM contacts
+                WHERE owner_user_id = ? AND consent_status = ?
+                ORDER BY consented_at DESC LIMIT ?
+                """,
+                (owner_user_id, status, limit),
+            )
+        return await self.conn.fetchall(
+            """
+            SELECT * FROM contacts
+            WHERE owner_user_id = ?
+            ORDER BY consented_at DESC LIMIT ?
+            """,
+            (owner_user_id, limit),
+        )
+
+    # ------------------------------------------------------------------
+    # Message Logs
+    # ------------------------------------------------------------------
+    async def log_message(
+        self,
+        user_id: int,
+        recipient: str,
+        channel: str,
+        provider: str,
+        mode: str,
+        body_preview: str,
+        status: str,
+        provider_message_id: str | None = None,
+        error_message: str | None = None,
+        batch_id: str | None = None,
+    ) -> int:
+        row_id = await self.conn.insert_returning_id(
+            """
+            INSERT INTO message_logs (
+                user_id, recipient, channel, provider, mode, body_preview,
+                status, provider_message_id, error_message, batch_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                recipient,
+                channel,
+                provider,
+                mode,
+                body_preview[:160],
+                status,
+                provider_message_id,
+                error_message,
+                batch_id,
+                utcnow_iso(),
+            ),
+        )
+        await self.conn.commit()
+        return row_id
+
+    async def list_user_logs(
+        self, user_id: int, limit: int = 20, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        if status:
+            return await self.conn.fetchall(
+                """
+                SELECT * FROM message_logs
+                WHERE user_id = ? AND status = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (user_id, status, limit),
+            )
+        return await self.conn.fetchall(
+            "SELECT * FROM message_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
+        )
+
+    async def count_recent_requests(self, user_id: int, since_iso: str) -> int:
+        row = await self.conn.fetchone(
+            "SELECT COUNT(*) AS cnt FROM message_logs WHERE user_id = ? AND created_at >= ?",
+            (user_id, since_iso),
+        )
+        return int(row["cnt"]) if row else 0
+
+    # ------------------------------------------------------------------
+    # OTP Challenges (Legitimate 2FA verification)
+    # ------------------------------------------------------------------
+    async def create_otp_challenge(
+        self, user_id: int, recipient: str, code_hash: str, expires_at_iso: str
+    ) -> int:
+        await self.conn.execute(
+            """
+            UPDATE otp_challenges
+            SET status = 'superseded'
+            WHERE user_id = ? AND recipient = ? AND status = 'pending'
+            """,
+            (user_id, recipient),
+        )
+        row_id = await self.conn.insert_returning_id(
+            """
+            INSERT INTO otp_challenges (user_id, recipient, code_hash, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user_id, recipient, code_hash, expires_at_iso, utcnow_iso()),
+        )
+        await self.conn.commit()
+        return row_id
+
+    async def get_active_otp(self, user_id: int, recipient: str) -> dict[str, Any] | None:
+        return await self.conn.fetchone(
+            """
+            SELECT * FROM otp_challenges
+            WHERE user_id = ? AND recipient = ? AND status = 'pending'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (user_id, recipient),
+        )
+
+    async def update_otp_attempt(
+        self, challenge_id: int, attempts: int, status: str, verified: bool = False
+    ) -> None:
+        verified_at = utcnow_iso() if verified else None
+        await self.conn.execute(
+            """
+            UPDATE otp_challenges
+            SET attempts = ?, status = ?, verified_at = COALESCE(?, verified_at)
+            WHERE id = ?
+            """,
+            (attempts, status, verified_at, challenge_id),
+        )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Global Stats (Admin)
+    # ------------------------------------------------------------------
+    async def get_global_stats(self) -> dict[str, int]:
+        stats: dict[str, int] = {}
+        queries = {
+            "total_users": "SELECT COUNT(*) AS cnt FROM users",
+            "active_keys": "SELECT COUNT(*) AS cnt FROM api_keys WHERE is_revoked = 0 AND redeemed_by IS NOT NULL",
+            "unused_keys": "SELECT COUNT(*) AS cnt FROM api_keys WHERE is_revoked = 0 AND redeemed_by IS NULL",
+            "pending_payments": "SELECT COUNT(*) AS cnt FROM payment_requests WHERE status = 'pending'",
+            "total_contacts": "SELECT COUNT(*) AS cnt FROM contacts WHERE consent_status = 'opted_in'",
+            "total_sent": "SELECT COUNT(*) AS cnt FROM message_logs WHERE status = 'sent'",
+            "total_failed": "SELECT COUNT(*) AS cnt FROM message_logs WHERE status != 'sent'",
+        }
+        for name, sql in queries.items():
+            row = await self.conn.fetchone(sql)
+            stats[name] = int(row["cnt"]) if row else 0
+        return stats
