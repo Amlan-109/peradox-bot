@@ -15,7 +15,7 @@ from telegram.ext import (
 from peradox.config import Settings
 from peradox.db.database import Database
 from peradox.db.repository import PeradoxRepository
-from peradox.handlers import account, admin, common, messaging
+from peradox.handlers import account, admin, bulk, common, messaging, settings
 from peradox.handlers.context import AppServices
 from peradox.services.messaging import MessagingService, OtpService
 from peradox.services.subscription import SubscriptionService
@@ -36,8 +36,7 @@ USER_COMMANDS = [
     BotCommand("contacts", "Manage opt-in consent & STOP list"),
     BotCommand("files", "Download delivery & contact CSVs"),
     BotCommand("status", "View my stats & active plan"),
-    BotCommand("contacts", "Manage opt-in consent & STOP list"),
-    BotCommand("proxy", "Set custom proxy for Playwright"),
+    BotCommand("proxy", "Proxy & recovery language settings"),
     BotCommand("log", "View delivery history"),
     BotCommand("setkey", "Manage / activate API key"),
     BotCommand("help", "Guide and help"),
@@ -77,11 +76,15 @@ async def post_init(application: Application) -> None:
 
 
 async def post_shutdown(application: Application) -> None:
-    """Cleanly close SQLite on shutdown."""
+    """Close the browser and SQLite on shutdown."""
+    services = application.bot_data.get("services")
+    if isinstance(services, AppServices):
+        closer = getattr(services.messaging.provider, "shutdown", None)
+        if closer:
+            await closer()
     db = application.bot_data.get("db")
     if isinstance(db, Database):
         await db.close()
-
 
 def build_application(settings: Settings) -> Application:
     """Wire all commands, callbacks, and message handlers."""
@@ -133,6 +136,9 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CallbackQueryHandler(messaging.contacts_callback, pattern=r"^contacts:"))
     app.add_handler(CallbackQueryHandler(messaging.otp_callback, pattern=r"^otp:"))
     app.add_handler(CallbackQueryHandler(messaging.nav_callback, pattern=r"^nav:"))
+    app.add_handler(CallbackQueryHandler(settings.proxy_callback, pattern=r"^proxy:"))
+    app.add_handler(CallbackQueryHandler(settings.language_callback, pattern=r"^lang:"))
+    app.add_handler(CallbackQueryHandler(bulk.bulk_callback, pattern=r"^bulk:"))
 
     # Document & text message handlers
     app.add_handler(MessageHandler(filters.Document.ALL, messaging.handle_bulk_document))

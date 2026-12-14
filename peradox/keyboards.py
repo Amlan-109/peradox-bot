@@ -38,8 +38,8 @@ def build_main_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
-def build_hub_inline_keyboard() -> InlineKeyboardMarkup:
-    """Inline service launcher shown on /start and /menu."""
+def build_hub_inline_keyboard(mode_label: str = "FB Official") -> InlineKeyboardMarkup:
+    """Inline workspace card shown on /start and /menu."""
     return InlineKeyboardMarkup(
         [
             [
@@ -47,12 +47,22 @@ def build_hub_inline_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("⚡ Bulk SMS", callback_data="nav:bulk_sms"),
             ],
             [
-                InlineKeyboardButton("🔐 2FA OTP Verify", callback_data="nav:otp_menu"),
-                InlineKeyboardButton("👥 Opt-In Contacts", callback_data="nav:contacts"),
+                InlineKeyboardButton("🔑 My Account", callback_data="nav:account"),
+                InlineKeyboardButton("🌐 Proxy", callback_data="nav:proxy"),
             ],
             [
-                InlineKeyboardButton("🔑 My Account", callback_data="nav:account"),
-                InlineKeyboardButton("📁 Reports", callback_data="nav:files"),
+                InlineKeyboardButton("📊 My Stats", callback_data="nav:stats"),
+                InlineKeyboardButton("📜 History", callback_data="nav:history"),
+            ],
+            [
+                InlineKeyboardButton(f"🔀 Switch Mode ({mode_label})", callback_data="nav:switch")],
+            [
+                InlineKeyboardButton("🌐 English / বাংলা", callback_data="nav:lang"),
+                InlineKeyboardButton("📖 Guide & Help", callback_data="nav:help"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
+                InlineKeyboardButton("☰ Main Menu", callback_data="nav:home"),
             ],
         ]
     )

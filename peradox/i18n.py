@@ -76,11 +76,15 @@ STRINGS: dict[str, dict[str, str]] = {
             "2. After payment, paste your <b>Transaction ID / Reference</b> here so the admin can review and issue your key.\n\n"
             "Tap /cancel to return."
         ),
-        "payment_submitted": (
-            "✅ Payment reference submitted (Request <b>#{req_id}</b>).\n"
-            "Admin <b>{admin}</b> will review it and send your API key once approved."
-        ),
-    },
+       "payment_submitted": (
+           "✅ Payment reference submitted (Request <b>#{req_id}</b>).\n"
+        "Admin <b>{admin}</b> will review it and send your API key once approved."
+),
+        "bulk_started": "📋 <b>Bulk SMS Send</b>\n\nPaste phone numbers or upload a <code>.txt</code> file.",
+        "bulk_cancelled": "🛑 Cancelling after the current number…",
+        "proxy_menu": "🌐 <b>Proxy</b>\nUse Test Connection for backend evidence.",
+        "language_menu": "🗣 <b>Recovery Language</b>\nRecovery Mode: Active: <b>{label}</b>",
+},
     "bn": {
         "welcome_hub": (
             "🏠 <b>{bot_name} সার্ভিসেস</b>\n\n"
@@ -154,9 +158,14 @@ STRINGS: dict[str, dict[str, str]] = {
             "ফিরে যেতে /cancel চাপুন।"
         ),
         "payment_submitted": (
-            "✅ পেমেন্ট রেফারেন্স জমা হয়েছে (রিকোয়েস্ট <b>#{req_id}</b>)।\n"
+            "✅ পেমেন্ট রেফারেন্স জমা হয়েছে (রিকোয়েস্ট <b>#{req_id}</b>)।\n"
             "অ্যাডমিন <b>{admin}</b> যাচাই করে আপনার API Key পাঠাবেন।"
-        ),
+),
+            "bulk_started": "📋 <b>বাল্ক SMS</b>\n\nনম্বর পেস্ট করুন বা <code>.txt</code> ফাইল পাঠান।",
+            "bulk_cancelled": "🛑 চলমান নম্বরের পর বাতিল হচ্ছে…",
+        "proxy_menu": "🌐 <b>প্রক্সি</b>\nযাচাই করতে Test Connection চাপুন।",
+        "language_menu": "🗣 <b>রিকভারি ভাষা</b>\nসক্রিয় মোড: <b>{label}</b>",
+        
     },
 }
 
