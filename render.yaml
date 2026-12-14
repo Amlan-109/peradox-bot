@@ -25,7 +25,9 @@ services:
       - key: WEEKLY_PLAN_PRICE_LABEL
         value: "$10 USDT / Weekly"
       - key: SMS_PROVIDER
-        value: "sandbox"
+        value: "playwright"
+      - key: PLAYWRIGHT_TIMEOUT
+        value: "20"
       - key: REQUIRE_OPT_IN
         value: "true"
       - key: RATE_LIMIT_PER_MINUTE

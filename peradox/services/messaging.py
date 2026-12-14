@@ -12,7 +12,6 @@ from datetime import datetime, timedelta
 from typing import Protocol
 import httpx
 
-from playwright.async_api import async_playwright
 from peradox.config import Settings
 from peradox.db.repository import PeradoxRepository, utcnow
 
@@ -56,7 +55,14 @@ class SandboxMessagingProvider:
     name = "sandbox"
 
     async def send(
-        self, recipient: str, body: str, channel: str = "sms", proxy: str | None = None
+        self,
+        recipient: str,
+        body: str,
+        channel: str = "sms",
+        proxy: str | None = None,
+        locale: str | None = None,
+        locale_mode: str = "normal",
+        transport: str = "fb_official",
     ) -> DeliveryResult:
         msg_id = f"SBX-{secrets.token_hex(6).upper()}"
         return DeliveryResult(
@@ -78,7 +84,14 @@ class TwilioMessagingProvider:
         self.from_number = from_number
 
     async def send(
-        self, recipient: str, body: str, channel: str = "sms", proxy: str | None = None
+        self,
+        recipient: str,
+        body: str,
+        channel: str = "sms",
+        proxy: str | None = None,
+        locale: str | None = None,
+        locale_mode: str = "normal",
+        transport: str = "fb_official",
     ) -> DeliveryResult:
         if not (self.account_sid and self.auth_token and self.from_number):
             return DeliveryResult(
@@ -135,7 +148,14 @@ class WebhookMessagingProvider:
         self.bearer_token = bearer_token
 
     async def send(
-        self, recipient: str, body: str, channel: str = "sms", proxy: str | None = None
+        self,
+        recipient: str,
+        body: str,
+        channel: str = "sms",
+        proxy: str | None = None,
+        locale: str | None = None,
+        locale_mode: str = "normal",
+        transport: str = "fb_official",
     ) -> DeliveryResult:
         if not self.webhook_url:
             return DeliveryResult(
@@ -218,6 +238,8 @@ class _BrowserManager:
     async def get(self):
         async with self._lock:
             if self._browser is None or not self._browser.is_connected():
+                from playwright.async_api import async_playwright
+
                 self._pw = await async_playwright().start()
                 self._browser = await self._pw.chromium.launch(
                     headless=True, args=_LAUNCH_ARGS
@@ -461,15 +483,23 @@ class MessagingService:
                 error=err_msg,
             )
 
-        result = await self.provider.send(
-            phone,
-            body,
-            channel=channel,
-            proxy=proxy,
-            locale=locale,
-            locale_mode=locale_mode,
-            transport=transport,
-        )
+        try:
+            result = await self.provider.send(
+                phone,
+                body,
+                channel=channel,
+                proxy=proxy,
+                locale=locale,
+                locale_mode=locale_mode,
+                transport=transport,
+            )
+        except Exception as exc:  # noqa: BLE001
+            result = DeliveryResult(
+                success=False,
+                provider=self.provider.name,
+                recipient=phone,
+                error=f"Provider error: {type(exc).__name__}: {str(exc)[:80]}",
+            )
         await self.repo.log_message(
             user_id=user_id,
             recipient=phone,

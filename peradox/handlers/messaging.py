@@ -260,8 +260,10 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await account_cmd(update, context)
     elif target == "history":
         await history_cmd(update, context)
-    elif target == "files":
-        await files_cmd(update, context)
+    elif target == "help":
+        from peradox.handlers.common import help_cmd
+
+        await help_cmd(update, context)
 
 
 # ------------------------------------------------------------------
@@ -455,13 +457,14 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if decision is None:
             clear_pending_state(context)
             return
+        proxy = await svc.repo.resolve_proxy(user["user_id"], svc.settings.playwright_proxy)
         res = await svc.messaging.send_authorized_message(
             user_id=user["user_id"],
             raw_recipient=recipient,
             body=text[:480],
             channel=user["preferred_channel"],
             mode="single",
-            proxy=context.user_data.get("custom_proxy"),
+            proxy=proxy,
         )
         clear_pending_state(context)
         if res.success:
@@ -495,11 +498,12 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if decision is None:
             clear_pending_state(context)
             return
+        proxy = await svc.repo.resolve_proxy(user["user_id"], svc.settings.playwright_proxy)
         res, demo_code = await svc.otp.issue_otp(
             user_id=user["user_id"],
             raw_recipient=text,
             channel=user["preferred_channel"],
-            proxy=context.user_data.get("custom_proxy"),
+            proxy=proxy,
         )
         clear_pending_state(context)
         if res.success:
@@ -543,6 +547,10 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not state:
         phone = normalize_e164(text)
         if phone:
+            if not await check_channel_gate(update, context, user):
+                return
+            if await check_and_prompt_quota(update, context, user) is None:
+                return
             context.user_data["draft_recipient"] = phone
             context.user_data["awaiting"] = "single_body"
             await reply_target(

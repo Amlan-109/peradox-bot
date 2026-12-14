@@ -92,6 +92,7 @@ async def run_bulk(
     chat_id, msg_id = progress.chat_id, progress.message_id
     started = time.perf_counter()
     sent = failed = blocked = 0
+    processed = 0
     rows: list[str] = []
     cancelled = False
 
@@ -147,7 +148,8 @@ async def run_bulk(
             rows.append(f"❌ {num} · {elapsed:.1f}s")
             context.user_data["bulk_failures"].append((num, res.error or "unknown"))
 
-        pct = int(100 * idx / len(numbers))
+        processed += 1
+        pct = int(100 * processed / len(numbers))
         rate = idx / max(time.perf_counter() - started, 0.01)
         try:
             await context.bot.edit_message_text(
@@ -155,7 +157,7 @@ async def run_bulk(
                 message_id=msg_id,
                 text=(
                     f"<b>BULK RECOVERY • {mode_label}</b>\n"
-                    f"{_bar(idx, len(numbers))} {idx}/{len(numbers)} ({pct}%) "
+                    f"{_bar(processed, len(numbers))} {processed}/{len(numbers)} ({pct}%) "
                     f"· {time.perf_counter() - started:.0f}s · {rate:.1f}/s\n"
                     f"OTP Sent: {sent} · Failed: {failed} · Blocked: {blocked}\n"
                     + "\n".join(rows[-8:])
@@ -182,7 +184,7 @@ async def run_bulk(
         message_id=msg_id,
         text=(
             f"<b>BULK RECOVERY • {mode_label} • COMPLETE</b>\n"
-            f"{_bar(len(rows), len(numbers))} {len(rows)}/{len(numbers)} "
+            f"{_bar(processed, len(numbers))} {processed}/{len(numbers)} "
             f"· {time.perf_counter() - started:.0f}s\n"
             f"OTP Sent: {sent} · Failed: {failed} · Blocked: {blocked}{tail}\n\n"
             + "\n".join(rows[-10:]) + "\n\nDone • files delivered below"

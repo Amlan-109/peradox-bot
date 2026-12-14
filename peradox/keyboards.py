@@ -31,9 +31,12 @@ def build_main_reply_keyboard() -> ReplyKeyboardMarkup:
     """Persistent reply keyboard matching the two-service layout."""
     rows = [
         [BTN_RECOVERY, BTN_AUTOCREATE],
-        [BTN_ACCOUNT],
-        [BTN_LANGUAGE],
-        [BTN_MAIN_MENU, BTN_HELP],
+        [BTN_SINGLE_SMS, BTN_BULK_SMS],
+        [BTN_OTP, BTN_CONTACTS],
+        [BTN_ACCOUNT, BTN_STATS, BTN_HISTORY],
+        [BTN_FILES, BTN_PROVIDER, BTN_TIMEZONE],
+        [BTN_PROXY, BTN_SWITCH_MODE, BTN_BACK],
+        [BTN_LANGUAGE, BTN_MAIN_MENU, BTN_HELP],
     ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
@@ -51,17 +54,7 @@ def build_hub_inline_keyboard(mode_label: str = "FB Official") -> InlineKeyboard
                 InlineKeyboardButton("🌐 Proxy", callback_data="nav:proxy"),
             ],
             [
-                InlineKeyboardButton("📊 My Stats", callback_data="nav:stats"),
-                InlineKeyboardButton("📜 History", callback_data="nav:history"),
-            ],
-            [
-                InlineKeyboardButton(f"🔀 Switch Mode ({mode_label})", callback_data="nav:switch")],
-            [
-                InlineKeyboardButton("🌐 English / বাংলা", callback_data="nav:lang"),
-                InlineKeyboardButton("📖 Guide & Help", callback_data="nav:help"),
-            ],
-            [
-                InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
+                InlineKeyboardButton(f"🔀 Switch Mode ({mode_label})", callback_data="nav:switch"),
                 InlineKeyboardButton("☰ Main Menu", callback_data="nav:home"),
             ],
         ]
@@ -104,8 +97,22 @@ def build_account_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
             ],
         ]
-    )
+   )
 
+
+def build_files_keyboard() -> InlineKeyboardMarkup:
+    """Inline actions for CSV report exports."""
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📥 Delivered Logs", callback_data="files:sent")],
+            [InlineKeyboardButton("📥 Failed / Blocked", callback_data="files:failed")],
+            [InlineKeyboardButton("📥 Opt-In Contacts", callback_data="files:contacts")],
+            [
+                InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
+                InlineKeyboardButton("🏠 Main Menu", callback_data="nav:home"),
+            ],
+        ]
+    )
 
 def build_otp_keyboard() -> InlineKeyboardMarkup:
     """Inline actions for 2FA OTP issuance & verification."""

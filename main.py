@@ -15,7 +15,8 @@ from telegram.ext import (
 from peradox.config import Settings
 from peradox.db.database import Database
 from peradox.db.repository import PeradoxRepository
-from peradox.handlers import account, admin, bulk, common, messaging, settings
+from peradox.handlers import account, admin, bulk, common, messaging
+from peradox.handlers import settings as settings_handlers
 from peradox.handlers.context import AppServices
 from peradox.services.messaging import MessagingService, OtpService
 from peradox.services.subscription import SubscriptionService
@@ -136,8 +137,8 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CallbackQueryHandler(messaging.contacts_callback, pattern=r"^contacts:"))
     app.add_handler(CallbackQueryHandler(messaging.otp_callback, pattern=r"^otp:"))
     app.add_handler(CallbackQueryHandler(messaging.nav_callback, pattern=r"^nav:"))
-    app.add_handler(CallbackQueryHandler(settings.proxy_callback, pattern=r"^proxy:"))
-    app.add_handler(CallbackQueryHandler(settings.language_callback, pattern=r"^lang:"))
+    app.add_handler(CallbackQueryHandler(settings_handlers.proxy_callback, pattern=r"^proxy:"))
+    app.add_handler(CallbackQueryHandler(settings_handlers.language_callback, pattern=r"^lang:"))
     app.add_handler(CallbackQueryHandler(bulk.bulk_callback, pattern=r"^bulk:"))
 
     # Document & text message handlers

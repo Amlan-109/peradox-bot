@@ -34,5 +34,7 @@ async def is_channel_member(bot: Bot, user_id: int, settings: Settings) -> bool:
         member = await bot.get_chat_member(chat_id=chat_ref, user_id=user_id)
         return member.status in ALLOWED_STATUSES
     except TelegramError as exc:
-        logger.warning("Channel membership check failed for %s: %s", user_id, exc)
-        return False
+        logger.warning(
+            "Channel membership check failed for %s (%s) - allowing through", user_id, exc
+        )
+        return True
