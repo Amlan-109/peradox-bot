@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
-from telegram import BotCommand
+from telegram import BotCommand, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
+    ContextTypes,
     filters,
 )
 
@@ -86,7 +87,16 @@ async def post_shutdown(application: Application) -> None:
     db = application.bot_data.get("db")
     if isinstance(db, Database):
         await db.close()
-
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log unhandled handler exceptions and tell the user instead of going silent."""
+    logger.exception("Unhandled exception", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(
+                "⚠️ Something broke while handling that. Try /menu."
+            )
+        except Exception:  # noqa: BLE001
+            pass
 def build_application(settings: Settings) -> Application:
     """Wire all commands, callbacks, and message handlers."""
     if not settings.bot_token or "replace-with-your" in settings.bot_token:
@@ -144,6 +154,7 @@ def build_application(settings: Settings) -> Application:
     # Document & text message handlers
     app.add_handler(MessageHandler(filters.Document.ALL, messaging.handle_bulk_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, messaging.route_text_input))
+    app.add_error_handler(on_error)
     return app
 
 

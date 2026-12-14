@@ -122,7 +122,10 @@ async def gate_verify_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         await send_main_hub(update, context, user)
     else:
-        await query.answer(t(user["language"], "channel_still_missing"), show_alert=True)
+        await reply_target(
+            update,
+            t(user["language"], "channel_still_missing"),
+        )
 
 
 async def pref_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

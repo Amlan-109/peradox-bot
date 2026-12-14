@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Sequence
 import aiosqlite
-
+import psycopg
 
 SQLITE_SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -252,48 +252,76 @@ async def _migrate(raw: Any, backend: str) -> None:
 class DBConnection:
     """Unified async connection wrapper over aiosqlite or psycopg."""
 
-    def __init__(self, backend: str, raw_conn: Any) -> None:
+    def __init__(self, backend: str, raw_conn: Any, owner: "Database | None" = None) -> None:
         self.backend = backend
         self.raw_conn = raw_conn
+        self._owner = owner
+
+    async def _run(self, op):
+        """Run a Postgres op, reconnecting once if the socket was dropped."""
+        if self.backend != "postgres":
+            return await op()
+        try:
+            return await op()
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            if self._owner is None:
+                raise
+            self.raw_conn = await self._owner._open_postgres()
+            return await op()
 
     async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
-        if self.backend == "postgres":
-            cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
+        async def _op() -> int:
+            if self.backend == "postgres":
+                cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
+                return int(cur.rowcount or 0)
+            cur = await self.raw_conn.execute(sql, tuple(params))
             return int(cur.rowcount or 0)
-        cur = await self.raw_conn.execute(sql, tuple(params))
-        return int(cur.rowcount or 0)
+
+        return await self._run(_op)
 
     async def insert_returning_id(self, sql: str, params: Sequence[Any] = ()) -> int:
-        if self.backend == "postgres":
-            pg_sql = _translate_placeholders(sql).rstrip().rstrip(";") + " RETURNING id"
-            cur = await self.raw_conn.execute(pg_sql, tuple(params))
-            row = await cur.fetchone()
-            assert row is not None
-            return int(row["id"])
-        cur = await self.raw_conn.execute(sql, tuple(params))
-        assert cur.lastrowid is not None
-        return int(cur.lastrowid)
+        async def _op() -> int:
+            if self.backend == "postgres":
+                pg_sql = _translate_placeholders(sql).rstrip().rstrip(";") + " RETURNING id"
+                cur = await self.raw_conn.execute(pg_sql, tuple(params))
+                row = await cur.fetchone()
+                assert row is not None
+                return int(row["id"])
+            cur = await self.raw_conn.execute(sql, tuple(params))
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid)
+
+        return await self._run(_op)
 
     async def fetchone(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
-        if self.backend == "postgres":
-            cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
-            row = await cur.fetchone()
-            return dict(row) if row is not None else None
-        async with self.raw_conn.execute(sql, tuple(params)) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row is not None else None
+        async def _op() -> dict[str, Any] | None:
+            if self.backend == "postgres":
+                cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
+                row = await cur.fetchone()
+                return dict(row) if row is not None else None
+            async with self.raw_conn.execute(sql, tuple(params)) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row is not None else None
+
+        return await self._run(_op)
 
     async def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
-        if self.backend == "postgres":
-            cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
-        async with self.raw_conn.execute(sql, tuple(params)) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+        async def _op() -> list[dict[str, Any]]:
+            if self.backend == "postgres":
+                cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
+            async with self.raw_conn.execute(sql, tuple(params)) as cur:
+                rows = await cur.fetchall()
+                return [dict(r) for r in rows]
+
+        return await self._run(_op)
 
     async def commit(self) -> None:
-        await self.raw_conn.commit()
+        async def _op() -> None:
+            await self.raw_conn.commit()
+
+        await self._run(_op)
 
     async def close(self) -> None:
         await self.raw_conn.close()
@@ -311,24 +339,28 @@ class Database:
     def backend_name(self) -> str:
         return "postgres" if self.database_url else "sqlite"
 
+    async def _open_postgres(self) -> Any:
+        """Open a fresh Postgres connection and make sure the schema exists."""
+        from psycopg.rows import dict_row
+
+        raw = await psycopg.AsyncConnection.connect(
+            self.database_url,
+            row_factory=dict_row,
+            autocommit=False,
+        )
+        for stmt in POSTGRES_SCHEMA_STATEMENTS:
+            await raw.execute(stmt)
+        await raw.commit()
+        await _migrate(raw, "postgres")
+        return raw
+
     async def connect(self) -> DBConnection:
         if self._wrapper is not None:
             return self._wrapper
 
         if self.database_url:
-            import psycopg
-            from psycopg.rows import dict_row
-
-            raw = await psycopg.AsyncConnection.connect(
-                self.database_url,
-                row_factory=dict_row,
-                autocommit=False,
-            )
-            for stmt in POSTGRES_SCHEMA_STATEMENTS:
-                await raw.execute(stmt)
-            await raw.commit()
-            await _migrate(raw, "postgres")
-            self._wrapper = DBConnection("postgres", raw)
+            raw = await self._open_postgres()
+            self._wrapper = DBConnection("postgres", raw, owner=self)
             return self._wrapper
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -337,7 +369,7 @@ class Database:
         await raw_sqlite.executescript(SQLITE_SCHEMA_SQL)
         await raw_sqlite.commit()
         await _migrate(raw_sqlite, "sqlite")
-        self._wrapper = DBConnection("sqlite", raw_sqlite)
+        self._wrapper = DBConnection("sqlite", raw_sqlite, owner=self)
         return self._wrapper
 
     @property
