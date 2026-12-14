@@ -59,13 +59,14 @@ async def ensure_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> dic
     )
 
 
-async def reply_target(update: Update, text: str, **kwargs: Any) -> None:
+async def reply_target(update: Update, text: str, **kwargs: Any):
     """Reply gracefully whether triggered by a message or a callback query."""
     kwargs.setdefault("parse_mode", ParseMode.HTML)
     if update.callback_query and update.callback_query.message:
-        await update.callback_query.message.reply_text(text, **kwargs)
-    elif update.effective_message:
-        await update.effective_message.reply_text(text, **kwargs)
+        return await update.callback_query.message.reply_text(text, **kwargs)
+    if update.effective_message:
+        return await update.effective_message.reply_text(text, **kwargs)
+    return None
 
 
 async def check_channel_gate(

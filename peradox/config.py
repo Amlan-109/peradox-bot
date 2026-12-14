@@ -63,6 +63,8 @@ class Settings:
     custom_sms_webhook_token: str
     require_opt_in: bool
     rate_limit_per_minute: int
+    playwright_proxy: str = ""
+    playwright_timeout: float = 7.0
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "Settings":
@@ -110,6 +112,9 @@ class Settings:
             custom_sms_webhook_token=os.getenv("CUSTOM_SMS_WEBHOOK_TOKEN", "").strip(),
             require_opt_in=_parse_bool(os.getenv("REQUIRE_OPT_IN"), default=True),
             rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))),
+            playwright_proxy=os.getenv("PLAYWRIGHT_PROXY", "").strip(),
+            playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "7"))),
+
         )
 
     def ensure_directories(self) -> None:

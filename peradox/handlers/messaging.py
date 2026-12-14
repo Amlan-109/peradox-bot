@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import secrets
+import re
 from html import escape
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from peradox.handlers.account import handle_payment_tx_input, process_key_redemption
@@ -19,8 +19,10 @@ from peradox.handlers.context import (
 )
 from peradox.keyboards import (
     build_contacts_keyboard,
+    build_language_keyboard,
     build_main_reply_keyboard,
     build_otp_keyboard,
+    build_proxy_keyboard,
 )
 from peradox.services.messaging import normalize_e164, parse_proxy_url
 
@@ -88,7 +90,7 @@ async def contacts_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 # ------------------------------------------------------------------
-# Single SMS (/send), Bulk SMS (/bulksend) & Proxy (/proxy)
+# Single SMS (/send), Bulk SMS (/bulksend), Recovery & Proxy
 # ------------------------------------------------------------------
 async def single_sms_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Start /send flow."""
@@ -120,43 +122,51 @@ async def bulk_sms_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if await check_and_prompt_quota(update, context, user) is None:
         return
 
-    svc = get_services(context)
-    clear_pending_state(context)
+    from peradox.handlers.bulk import start_bulk
 
-    if svc.settings.sms_provider == "playwright":
-        context.user_data["draft_message"] = "OTP_RECOVERY"
-        context.user_data["awaiting"] = "bulk_recipients"
-        await reply_target(
-            update,
-            "📋 <b>Bulk SMS Send</b>\n\n"
-            "Paste phone numbers (one per line) or upload a <code>.txt</code> file directly:\n"
-            "<code>+8801700000000\n+8801700000001</code>",
-        )
+    await start_bulk(update, context)
+
+
+async def recovery_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Recovery hub: single number or batch."""
+    user = await ensure_user(update, context)
+    if user is None:
         return
-
-    context.user_data["awaiting"] = "bulk_message"
+    if not await check_channel_gate(update, context, user):
+        return
+    clear_pending_state(context)
     await reply_target(
         update,
-        "⚡ <b>Bulk Authorized Broadcast</b>\n"
-        "Step 1/2: Send the message text to broadcast to your opted-in recipients\n"
-        "(reply <code>STOP</code> instructions are recommended), or tap /cancel.",
+        "🛰 <b>Recovery</b>\n\nSend one number, or run a batch.",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🚀 Single", callback_data="nav:single_sms"),
+                    InlineKeyboardButton("⚡ Bulk", callback_data="nav:bulk_sms"),
+                ],
+                [InlineKeyboardButton("☰ Menu", callback_data="nav:home")],
+            ]
+        ),
+    )
+
+
+async def autocreate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Auto Create placeholder."""
+    user = await ensure_user(update, context)
+    if user is None:
+        return
+    await reply_target(
+        update,
+        "🧾 <b>Auto Create</b>\n\nNot wired yet.",
+        reply_markup=build_main_reply_keyboard(),
     )
 
 
 async def proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Set or view custom proxy for Playwright requests."""
-    user = await ensure_user(update, context)
-    if user is None:
-        return
-    current = context.user_data.get("custom_proxy") or "Direct (Local IP)"
-    context.user_data["awaiting"] = "set_proxy"
-    await reply_target(
-        update,
-        f"🌐 <b>Proxy Settings</b>\n"
-        f"Current: <code>{escape(current)}</code>\n\n"
-        f"Send a new proxy as <code>host:port:user:pass</code> or <code>host:port</code>,\n"
-        f"or send <code>direct</code> to clear.",
-    )
+    """Open the proxy settings screen."""
+    from peradox.handlers.settings import proxy_menu
+
+    await proxy_menu(update, context)
 
 
 # ------------------------------------------------------------------
@@ -234,6 +244,18 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await otp_cmd(update, context)
     elif target == "contacts":
         await contacts_cmd(update, context)
+    elif target == "proxy":
+        from peradox.handlers.settings import proxy_menu
+
+        await proxy_menu(update, context)
+    elif target == "lang":
+        from peradox.handlers.settings import language_menu
+
+        await language_menu(update, context)
+    elif target == "switch":
+        from peradox.handlers.settings import switch_mode
+
+        await switch_mode(update, context)
     elif target in {"account", "stats"}:
         await account_cmd(update, context)
     elif target == "history":
@@ -260,70 +282,9 @@ async def handle_bulk_document(update: Update, context: ContextTypes.DEFAULT_TYP
     tg_file = await context.bot.get_file(doc.file_id)
     raw_bytes = await tg_file.download_as_bytearray()
     text_data = raw_bytes.decode("utf-8", errors="ignore")
-    await _execute_bulk_send(update, context, user, text_data)
+    from peradox.handlers.bulk import run_bulk
 
-
-async def _execute_bulk_send(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    user: dict,
-    raw_recipients: str,
-) -> None:
-    svc = get_services(context)
-    body = context.user_data.get("draft_message", "")
-    if not body:
-        clear_pending_state(context)
-        await reply_target(update, "❌ Missing draft message. Start again with /bulksend.")
-        return
-
-    tokens = [tok.strip() for tok in raw_recipients.replace(",", "\n").splitlines() if tok.strip()]
-    unique_numbers: list[str] = list(dict.fromkeys(tokens))
-    if not unique_numbers:
-        await reply_target(update, "❌ No phone numbers found. Send numbers or /cancel.")
-        return
-
-    batch_id = f"BATCH-{secrets.token_hex(4).upper()}"
-    sent_count = 0
-    blocked_count = 0
-    failed_count = 0
-    stopped_quota = False
-
-    for raw_num in unique_numbers[:500]:
-        fresh_user = await svc.repo.get_user(user["user_id"])
-        assert fresh_user is not None
-        decision = await svc.subscriptions.check_quota(fresh_user)
-        if not decision.allowed:
-            stopped_quota = True
-            break
-
-        res = await svc.messaging.send_authorized_message(
-            user_id=user["user_id"],
-            raw_recipient=raw_num,
-            body=body,
-            channel=fresh_user["preferred_channel"],
-            mode="bulk",
-            batch_id=batch_id,
-            proxy=context.user_data.get("custom_proxy"),
-        )
-        if res.success:
-            await svc.subscriptions.consume(user["user_id"], decision)
-            sent_count += 1
-        elif res.error and "opted" in res.error.lower():
-            blocked_count += 1
-        else:
-            failed_count += 1
-
-    clear_pending_state(context)
-    summary = (
-        f"⚡ <b>Bulk Broadcast Complete</b> (<code>{batch_id}</code>)\n"
-        f"• Sent: <b>{sent_count}</b>\n"
-        f"• Blocked (Consent/Opt-Out): <b>{blocked_count}</b>\n"
-        f"• Failed (Invalid/Gateway): <b>{failed_count}</b>\n"
-        f"Use /files to export detailed CSV logs."
-    )
-    if stopped_quota:
-        summary += "\n⚠️ Stopped early because quota/rate limit was reached."
-    await reply_target(update, summary, reply_markup=build_main_reply_keyboard())
+    await run_bulk(update, context, user, text_data)
 
 
 async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -337,8 +298,10 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         timezone_menu,
         toggle_language,
     )
+    from peradox.handlers.settings import switch_mode
     from peradox.keyboards import (
         BTN_ACCOUNT,
+        BTN_AUTOCREATE,
         BTN_BACK,
         BTN_BULK_SMS,
         BTN_CONTACTS,
@@ -349,8 +312,11 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         BTN_MAIN_MENU,
         BTN_OTP,
         BTN_PROVIDER,
+        BTN_PROXY,
+        BTN_RECOVERY,
         BTN_SINGLE_SMS,
         BTN_STATS,
+        BTN_SWITCH_MODE,
         BTN_TIMEZONE,
     )
 
@@ -373,6 +339,10 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         BTN_HELP: help_cmd,
         BTN_BACK: back_or_cancel_cmd,
         BTN_MAIN_MENU: start_cmd,
+        BTN_PROXY: proxy_cmd,
+        BTN_SWITCH_MODE: switch_mode,
+        BTN_RECOVERY: recovery_cmd,
+        BTN_AUTOCREATE: autocreate_cmd,
     }
     if text in button_routes:
         clear_pending_state(context)
@@ -397,11 +367,11 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         cleaned = text.strip()
         if cleaned.lower() in {"direct", "none", "clear", "-"}:
             clear_pending_state(context)
-            context.user_data.pop("custom_proxy", None)
+            await svc.repo.set_setting(user["user_id"], "proxy_mode", "direct")
             await reply_target(
                 update,
                 "🌐 Proxy cleared. Using the direct connection.",
-                reply_markup=build_main_reply_keyboard(),
+                reply_markup=build_proxy_keyboard("direct", None),
             )
             return
         if parse_proxy_url(cleaned) is None:
@@ -412,11 +382,26 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
             return
         clear_pending_state(context)
-        context.user_data["custom_proxy"] = cleaned
+        await svc.repo.set_setting(user["user_id"], "proxy_url", cleaned)
+        await svc.repo.set_setting(user["user_id"], "proxy_mode", "custom")
         await reply_target(
             update,
             f"✅ Proxy saved: <code>{escape(cleaned)}</code>",
-            reply_markup=build_main_reply_keyboard(),
+            reply_markup=build_proxy_keyboard("custom", cleaned),
+        )
+        return
+
+    if state == "set_locale":
+        if not re.fullmatch(r"[a-z]{2}_[A-Z]{2}", text):
+            await reply_target(update, "❌ Format: <code>en_US</code>")
+            return
+        clear_pending_state(context)
+        await svc.repo.set_setting(user["user_id"], "recovery_locale", text)
+        await svc.repo.set_setting(user["user_id"], "recovery_mode", "custom")
+        await reply_target(
+            update,
+            f"✅ Locale set: <code>{text}</code>",
+            reply_markup=build_language_keyboard("custom", text),
         )
         return
 
@@ -499,18 +484,10 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
         return
 
-    if state == "bulk_message":
-        context.user_data["draft_message"] = text[:480]
-        context.user_data["awaiting"] = "bulk_recipients"
-        await reply_target(
-            update,
-            "📄 Step 2/2: Paste E.164 phone numbers (one per line or comma-separated), "
-            "or upload a <code>.txt</code> / <code>.csv</code> file:",
-        )
-        return
-
     if state == "bulk_recipients":
-        await _execute_bulk_send(update, context, user, text)
+        from peradox.handlers.bulk import run_bulk
+
+        await run_bulk(update, context, user, text)
         return
 
     if state == "otp_send_phone":
@@ -562,6 +539,20 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         }
         await reply_target(update, msg_map.get(status, "❌ Verification failed."), reply_markup=build_otp_keyboard())
         return
+
+    if not state:
+        phone = normalize_e164(text)
+        if phone:
+            context.user_data["draft_recipient"] = phone
+            context.user_data["awaiting"] = "single_body"
+            await reply_target(
+                update,
+                f"✍️ Recipient: <code>{escape(phone)}</code>\nNow send the message text:",
+            )
+            return
+        if text.startswith("lift_"):
+            await process_key_redemption(update, context, user, text)
+            return
 
     await reply_target(
         update,

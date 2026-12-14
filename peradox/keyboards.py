@@ -6,32 +6,34 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMa
 
 
 # Button label constants so handlers match cleanly
+BTN_RECOVERY = "🛰 Recovery"
+BTN_AUTOCREATE = "🧾 Auto Create"
+BTN_ACCOUNT = "🔑 My Account"
+BTN_LANGUAGE = "🌐 English / বাংলা"
+BTN_MAIN_MENU = "☰ Menu / মেনু"
+BTN_HELP = "📖 Guide & Help"
+
 BTN_SINGLE_SMS = "🚀 Single SMS"
 BTN_BULK_SMS = "⚡ Bulk SMS"
 BTN_OTP = "🔐 2FA / OTP Verify"
 BTN_CONTACTS = "👥 Opt-In Contacts"
-BTN_ACCOUNT = "🔑 My Account"
-BTN_PROVIDER = "📡 Channel / Provider"
+BTN_PROXY = "🌐 Proxy"
+BTN_SWITCH_MODE = "🔀 Switch Mode"
 BTN_STATS = "📊 My Stats"
 BTN_HISTORY = "📜 History"
 BTN_FILES = "📁 Delivery Reports"
+BTN_PROVIDER = "📡 Channel / Provider"
 BTN_TIMEZONE = "🕒 Timezone"
-BTN_LANGUAGE = "🌐 English / বাংলা"
-BTN_HELP = "📖 Guide & Help"
 BTN_BACK = "⬅️ Back"
-BTN_MAIN_MENU = "🏠 Main Menu"
 
 
 def build_main_reply_keyboard() -> ReplyKeyboardMarkup:
-    """Persistent 7-row reply keyboard for Peradox."""
+    """Persistent reply keyboard matching the two-service layout."""
     rows = [
-        [BTN_SINGLE_SMS, BTN_BULK_SMS],
-        [BTN_OTP, BTN_CONTACTS],
-        [BTN_ACCOUNT, BTN_PROVIDER],
-        [BTN_STATS, BTN_HISTORY],
-        [BTN_FILES, BTN_TIMEZONE],
-        [BTN_LANGUAGE, BTN_HELP],
-        [BTN_BACK, BTN_MAIN_MENU],
+        [BTN_RECOVERY, BTN_AUTOCREATE],
+        [BTN_ACCOUNT],
+        [BTN_LANGUAGE],
+        [BTN_MAIN_MENU, BTN_HELP],
     ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
@@ -159,13 +161,57 @@ def build_timezone_keyboard(current_tz: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def build_files_keyboard() -> InlineKeyboardMarkup:
-    """Inline CSV export selector for /files."""
+def build_proxy_keyboard(mode: str, saved: str | None) -> InlineKeyboardMarkup:
+    """Proxy settings screen."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if saved:
+        rows.append([InlineKeyboardButton(f"Saved: {saved[:34]}", callback_data="proxy:noop")])
+    rows += [
+        [
+            InlineKeyboardButton("Set / Change Proxy", callback_data="proxy:set"),
+            InlineKeyboardButton("Test Connection", callback_data="proxy:test"),
+        ],
+        [
+            InlineKeyboardButton(("• " if mode == "direct" else "") + "Direct (Auto Create)",
+                                 callback_data="proxy:direct"),
+            InlineKeyboardButton(("• " if mode == "server_default" else "") + "Server Default",
+                                 callback_data="proxy:server"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
+            InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
+        ],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def build_language_keyboard(mode: str, locale: str | None) -> InlineKeyboardMarkup:
+    """Recovery-language screen."""
+    mark = lambda active, label: ("• " if active else "") + label  # noqa: E731
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("📥 Delivered Logs (.csv)", callback_data="files:sent")],
-            [InlineKeyboardButton("📥 Failed / Blocked Logs (.csv)", callback_data="files:failed")],
-            [InlineKeyboardButton("📥 Opt-In Contacts (.csv)", callback_data="files:contacts")],
-            [InlineKeyboardButton("🏠 Main Menu", callback_data="nav:home")],
+            [InlineKeyboardButton(mark(mode == "normal", "Normal • English"), callback_data="lang:normal")],
+            [InlineKeyboardButton(mark(mode == "random", "Random • Auto (76 langs)"), callback_data="lang:random")],
+            [InlineKeyboardButton(mark(mode == "custom", f"Custom • {locale or 'Choose Language'}"),
+                                  callback_data="lang:custom")],
+            [
+                InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
+                InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
+            ],
         ]
+    )
+
+
+def build_bulk_running_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="bulk:cancel")]])
+
+
+def build_bulk_done_keyboard(has_failures: bool) -> InlineKeyboardMarkup:
+    row = []
+    if has_failures:
+        row.append(InlineKeyboardButton("Failed", callback_data="bulk:failed"))
+    row.append(InlineKeyboardButton("New Bulk", callback_data="bulk:new"))
+    return InlineKeyboardMarkup(
+        [row, [InlineKeyboardButton("☰ Menu", callback_data="nav:home"),
+               InlineKeyboardButton("⬅️ Back", callback_data="nav:back")]]
     )

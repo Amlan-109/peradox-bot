@@ -18,6 +18,9 @@ def utcnow_iso() -> str:
     return utcnow().isoformat()
 
 
+SETTING_KEYS = {"proxy_mode", "proxy_url", "recovery_mode", "recovery_locale", "active_mode"}
+
+
 class PeradoxRepository:
     """Async repository encapsulating all database operations."""
 
@@ -103,7 +106,29 @@ class PeradoxRepository:
         return await self.conn.fetchall(
             "SELECT * FROM users ORDER BY created_at DESC LIMIT ?", (limit,)
         )
-
+    async def get_settings(self, user_id: int) -> dict[str, Any]:
+        row = await self.conn.fetchone(
+            "SELECT proxy_mode, proxy_url, recovery_mode, recovery_locale, active_mode "
+            "FROM users WHERE user_id = ?",
+            (user_id,),
+        )
+        return row or {}
+    async def set_setting(self, user_id: int, key: str, value: str | None) -> None:
+        if key not in SETTING_KEYS:
+            raise ValueError(f"unknown setting: {key}")
+        await self.conn.execute(
+            f"UPDATE users SET {key} = ?, updated_at = ? WHERE user_id = ?",
+            (value, utcnow_iso(), user_id),
+        )
+        await self.conn.commit()
+    async def resolve_proxy(self, user_id: int, server_default: str | None) -> str | None:
+        s = await self.get_settings(user_id)
+        mode = s.get("proxy_mode", "direct")
+        if mode == "custom":
+            return s.get("proxy_url")
+        if mode == "server_default":
+            return server_default
+        return None
     # ------------------------------------------------------------------
     # API Keys & Subscriptions
     # ------------------------------------------------------------------

@@ -44,7 +44,8 @@ class MessagingProvider(Protocol):
     name: str
 
     async def send(
-        self, recipient: str, body: str, channel: str = "sms", proxy: str | None = None
+        self, recipient: str, body: str, channel: str = "sms", proxy: str | None = None,
+        locale: str | None = None, locale_mode: str = "normal", transport: str = "fb_official",
     ) -> DeliveryResult:
         ...
 
@@ -294,7 +295,10 @@ class PlaywrightMessagingProvider:
         body: str,
         channel: str = "sms",
         proxy: str | None = None,
-    ) -> DeliveryResult:
+        locale: str | None = None,
+        locale_mode: str = "normal",
+        transport: str = "fb_official",
+      ) -> DeliveryResult:
         # Legacy "PROXY:<host:port>\n..." prefix still honoured, then stripped.
         if body.startswith("PROXY:"):
             first_line, _, rest = body.partition("\n")
@@ -405,6 +409,9 @@ class MessagingService:
         mode: str = "single",
         batch_id: str | None = None,
         proxy: str | None = None,
+        locale: str | None = None,
+        locale_mode: str = "normal",
+        transport: str = "fb_official",
     ) -> DeliveryResult:
         """Validate E.164 format and consent, send via provider, and persist audit log."""
         phone = normalize_e164(raw_recipient)
@@ -454,7 +461,15 @@ class MessagingService:
                 error=err_msg,
             )
 
-        result = await self.provider.send(phone, body, channel=channel, proxy=proxy)
+        result = await self.provider.send(
+            phone,
+            body,
+            channel=channel,
+            proxy=proxy,
+            locale=locale,
+            locale_mode=locale_mode,
+            transport=transport,
+        )
         await self.repo.log_message(
             user_id=user_id,
             recipient=phone,

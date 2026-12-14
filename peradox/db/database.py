@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS users (
     total_failed INTEGER NOT NULL DEFAULT 0,
     active_key TEXT,
     is_banned INTEGER NOT NULL DEFAULT 0,
+    proxy_mode TEXT NOT NULL DEFAULT 'direct',
+    proxy_url TEXT,
+    recovery_mode TEXT NOT NULL DEFAULT 'normal',
+    recovery_locale TEXT,
+    active_mode TEXT NOT NULL DEFAULT 'fb_official',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -129,6 +134,11 @@ POSTGRES_SCHEMA_STATEMENTS = [
         total_failed INTEGER NOT NULL DEFAULT 0,
         active_key TEXT,
         is_banned INTEGER NOT NULL DEFAULT 0,
+        proxy_mode TEXT NOT NULL DEFAULT 'direct',
+        proxy_url TEXT,
+        recovery_mode TEXT NOT NULL DEFAULT 'normal',
+        recovery_locale TEXT,
+        active_mode TEXT NOT NULL DEFAULT 'fb_official',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )
@@ -217,6 +227,28 @@ def _translate_placeholders(sql: str) -> str:
     return sql.replace("?", "%s")
 
 
+SETTING_COLUMNS = [
+    ("proxy_mode", "TEXT NOT NULL DEFAULT 'direct'"),
+    ("proxy_url", "TEXT"),
+    ("recovery_mode", "TEXT NOT NULL DEFAULT 'normal'"),
+    ("recovery_locale", "TEXT"),
+    ("active_mode", "TEXT NOT NULL DEFAULT 'fb_official'"),
+]
+
+
+async def _migrate(raw: Any, backend: str) -> None:
+    """Add settings columns to pre-existing databases (idempotent)."""
+    for name, ddl in SETTING_COLUMNS:
+        if backend == "postgres":
+            await raw.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {name} {ddl}")
+        else:
+            try:
+                await raw.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+            except Exception:  # noqa: BLE001 - column already present
+                pass
+    await raw.commit()
+
+
 class DBConnection:
     """Unified async connection wrapper over aiosqlite or psycopg."""
 
@@ -295,6 +327,7 @@ class Database:
             for stmt in POSTGRES_SCHEMA_STATEMENTS:
                 await raw.execute(stmt)
             await raw.commit()
+            await _migrate(raw, "postgres")
             self._wrapper = DBConnection("postgres", raw)
             return self._wrapper
 
@@ -303,6 +336,7 @@ class Database:
         raw_sqlite.row_factory = aiosqlite.Row
         await raw_sqlite.executescript(SQLITE_SCHEMA_SQL)
         await raw_sqlite.commit()
+        await _migrate(raw_sqlite, "sqlite")
         self._wrapper = DBConnection("sqlite", raw_sqlite)
         return self._wrapper
 
