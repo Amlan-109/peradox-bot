@@ -6,6 +6,7 @@ from html import escape
 
 import httpx
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
 from peradox.handlers.context import ensure_user, get_services, reply_target
@@ -14,7 +15,8 @@ from peradox.keyboards import (
     build_main_reply_keyboard,
     build_proxy_keyboard,
 )
-from peradox.services.messaging import parse_proxy_url
+from peradox.locales import LOCALE_CODES
+from peradox.services.messaging import ProxyFormatError, parse_proxy_url
 
 
 async def proxy_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -76,7 +78,11 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if s.get("proxy_mode") == "custom" and not candidate:
             await reply_target(update, "❌ No proxy saved. Use Set / Change Proxy first.")
             return
-        cfg = parse_proxy_url(candidate) if candidate else None
+        try:
+            cfg = parse_proxy_url(candidate) if candidate else None
+        except ProxyFormatError as exc:
+            await reply_target(update, f"❌ Saved proxy is malformed: {escape(str(exc))}")
+            return
         if candidate and cfg is None:
             await reply_target(update, "❌ Saved proxy is malformed.")
             return
@@ -98,6 +104,31 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
 
 
+async def _render_language(update: Update, context: ContextTypes.DEFAULT_TYPE, s: dict, page: int = 0) -> None:
+    """Render the recovery-language screen, editing in place when possible."""
+    mode = s.get("recovery_mode", "normal")
+    locale = s.get("recovery_locale")
+    label = {
+        "normal": "Normal • English",
+        "random": "Random • Auto (76 langs)",
+        "custom": f"Custom • {locale or 'none'}",
+    }.get(mode, mode)
+    text = (
+        f"🗣 <b>Recovery Language</b>\nRecovery Mode: Active: <b>{escape(label)}</b>\n\n"
+        "Normal — English only.\nRandom — auto-picks a language for every number.\n"
+        "Custom — fixed language for all numbers."
+    )
+    markup = build_language_keyboard(mode, locale, page)
+    query = update.callback_query
+    if query is not None and query.message is not None:
+        try:
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    await reply_target(update, text, reply_markup=markup)
+
+
 async def language_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show recovery-language settings."""
     user = await ensure_user(update, context)
@@ -105,19 +136,7 @@ async def language_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     svc = get_services(context)
     s = await svc.repo.get_settings(user["user_id"])
-    mode = s.get("recovery_mode", "normal")
-    label = {
-        "normal": "Normal • English",
-        "random": "Random • Auto (76 langs)",
-        "custom": f"Custom • {s.get('recovery_locale') or 'none'}",
-    }.get(mode, mode)
-    await reply_target(
-        update,
-        f"🗣 <b>Recovery Language</b>\nRecovery Mode: Active: <b>{escape(label)}</b>\n\n"
-        "Normal — English only.\nRandom — auto-picks a language for every number.\n"
-        "Custom — fixed language for all numbers.",
-        reply_markup=build_language_keyboard(mode, s.get("recovery_locale")),
-    )
+    await _render_language(update, context, s, 0)
 
 
 async def language_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -130,7 +149,32 @@ async def language_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if user is None:
         return
     svc = get_services(context)
-    action = query.data.split(":", 1)[1]
+    parts = query.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    arg = parts[2] if len(parts) > 2 else None
+    s = await svc.repo.get_settings(user["user_id"])
+
+    if action == "noop":
+        return
+
+    if action == "page":
+        try:
+            page = int(arg or "0")
+        except ValueError:
+            page = 0
+        await _render_language(update, context, s, page)
+        return
+
+    if action == "set":
+        if arg not in LOCALE_CODES:
+            await reply_target(update, f"❌ Unknown locale: <code>{escape(arg or '')}</code>")
+            return
+        await svc.repo.set_setting(user["user_id"], "recovery_locale", arg)
+        await svc.repo.set_setting(user["user_id"], "recovery_mode", "custom")
+        await _render_language(
+            update, context, {"recovery_mode": "custom", "recovery_locale": arg}
+        )
+        return
 
     if action == "custom":
         context.user_data["awaiting"] = "set_locale"
@@ -139,25 +183,29 @@ async def language_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         return
 
-    await svc.repo.set_setting(user["user_id"], "recovery_mode", action)
-    s = await svc.repo.get_settings(user["user_id"])
-    await reply_target(
-        update,
-        f"✅ Recovery mode: <b>{action}</b>",
-        reply_markup=build_language_keyboard(action, s.get("recovery_locale")),
-    )
+    if action in {"normal", "random"}:
+        await svc.repo.set_setting(user["user_id"], "recovery_mode", action)
+        await _render_language(
+            update,
+            context,
+            {"recovery_mode": action, "recovery_locale": s.get("recovery_locale")},
+        )
 
 
 async def switch_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Flip between transport modes."""
+    """Cycle Lite → Basic → Official."""
+    from peradox.handlers.messaging import mode_label
+
     user = await ensure_user(update, context)
     if user is None:
         return
     svc = get_services(context)
     s = await svc.repo.get_settings(user["user_id"])
-    nxt = "fb_basic" if s.get("active_mode") == "fb_official" else "fb_official"
+    order = ["fb_lite", "fb_basic", "fb_official"]
+    current = s.get("active_mode") or "fb_official"
+    nxt = order[(order.index(current) + 1) % len(order)] if current in order else order[0]
     await svc.repo.set_setting(user["user_id"], "active_mode", nxt)
-    label = "FB Official" if nxt == "fb_official" else "FB Basic"
+    label = mode_label(nxt)
     await reply_target(
         update, f"🔀 Active Mode: <b>{label}</b>", reply_markup=build_main_reply_keyboard()
     )

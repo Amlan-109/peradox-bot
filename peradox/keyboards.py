@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from peradox.locales import LOCALE_LABELS, clamp_page, page_count, page_slice
 
 
 # Button label constants so handlers match cleanly
@@ -202,22 +203,49 @@ def build_proxy_keyboard(mode: str, saved: str | None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def build_language_keyboard(mode: str, locale: str | None) -> InlineKeyboardMarkup:
-    """Recovery-language screen."""
-    mark = lambda active, label: ("• " if active else "") + label  # noqa: E731
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton(mark(mode == "normal", "Normal • English"), callback_data="lang:normal")],
-            [InlineKeyboardButton(mark(mode == "random", "Random • Auto (76 langs)"), callback_data="lang:random")],
-            [InlineKeyboardButton(mark(mode == "custom", f"Custom • {locale or 'Choose Language'}"),
-                                  callback_data="lang:custom")],
-            [
-                InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
-                InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
-            ],
-        ]
-    )
+def build_language_keyboard(
+    mode: str, locale: str | None, page: int = 0
+) -> InlineKeyboardMarkup:
+    """Paginated recovery-language picker."""
+    page = clamp_page(page)
+    entries = page_slice(page)
+    total = page_count()
 
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(("• " if mode == "normal" else "") + "Normal", callback_data="lang:normal"),
+            InlineKeyboardButton(("• " if mode == "random" else "") + "Random", callback_data="lang:random"),
+        ]
+    ]
+    if mode == "custom" and locale:
+        rows.append([
+            InlineKeyboardButton(
+                f"Custom: {LOCALE_LABELS.get(locale, locale)}", callback_data="lang:noop"
+            )
+        ])
+
+    for i in range(0, len(entries), 2):
+        rows.append([
+            InlineKeyboardButton(
+                ("✅ " if code == locale else "") + f"{flag} {label}",
+                callback_data=f"lang:set:{code}",
+            )
+            for code, label, flag in entries[i:i + 2]
+        ])
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"lang:page:{page - 1}"))
+    nav.append(InlineKeyboardButton(f"{page + 1}/{total}", callback_data="lang:noop"))
+    if page < total - 1:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"lang:page:{page + 1}"))
+    rows.append(nav)
+
+    rows.append([
+        InlineKeyboardButton("⌨️ Enter code", callback_data="lang:custom"),
+        InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
+    ])
+    return InlineKeyboardMarkup(rows)
 
 def build_bulk_running_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="bulk:cancel")]])

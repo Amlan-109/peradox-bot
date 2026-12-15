@@ -7,6 +7,7 @@ import inspect
 import pytest
 
 from peradox.services.messaging import (
+    PlaywrightMessagingProvider,
     SandboxMessagingProvider,
     TwilioMessagingProvider,
     WebhookMessagingProvider,
@@ -17,7 +18,12 @@ REQUIRED = {"recipient", "body", "channel", "proxy", "locale", "locale_mode", "t
 
 @pytest.mark.parametrize(
     "cls",
-    [SandboxMessagingProvider, TwilioMessagingProvider, WebhookMessagingProvider],
+    [
+        SandboxMessagingProvider,
+        TwilioMessagingProvider,
+        WebhookMessagingProvider,
+        PlaywrightMessagingProvider,
+    ],
 )
 def test_send_accepts_dispatch_kwargs(cls):
     params = set(inspect.signature(cls.send).parameters)

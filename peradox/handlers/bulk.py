@@ -23,6 +23,7 @@ from peradox.keyboards import (
     build_bulk_running_keyboard,
 )
 from peradox.services.messaging import DeliveryResult, normalize_e164
+from peradox.handlers.messaging import resolve_transport
 
 
 def _bar(done: int, total: int, width: int = 10) -> str:
@@ -79,7 +80,7 @@ async def run_bulk(
     fixed = settings.get("recovery_locale")
     timeout = svc.settings.playwright_timeout
     batch_id = f"BATCH-{secrets.token_hex(4).upper()}"
-    mode_label = "FB Official" if mode == "fb_official" else "FB Basic"
+    mode_label = {"fb_lite": "FB Lite", "fb_basic": "FB Basic"}.get(mode, "FB Official")
 
     context.user_data["bulk_cancel"] = False
     context.user_data["bulk_failures"] = []
@@ -127,7 +128,7 @@ async def run_bulk(
                     proxy=proxy,
                     locale=fixed,
                     locale_mode=lang_mode,
-                    transport=mode,
+                    transport=resolve_transport(mode),
                 ),
                 timeout=timeout,
             )

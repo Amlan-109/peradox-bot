@@ -126,11 +126,12 @@ async def send_main_hub(
 ) -> None:
     """Send the main reply keyboard and hub welcome card."""
     from peradox.keyboards import build_hub_inline_keyboard
+    from peradox.handlers.messaging import mode_label as _mode_label
 
     svc = get_services(context)
     lang = user["language"]
     stored = await svc.repo.get_settings(user["user_id"])
-    mode_label = "FB Basic" if stored.get("active_mode") == "fb_basic" else "FB Official"
+    mode_label = mode_label(stored.get("active_mode"))
     await reply_target(
         update,
         t(lang, "main_menu"),
