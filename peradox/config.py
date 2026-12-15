@@ -64,6 +64,12 @@ class Settings:
     require_opt_in: bool
     rate_limit_per_minute: int
     playwright_proxy: str = ""
+    default_locale: str = "en_US"
+    default_locale_mode: str = "normal"
+    default_transport: str = "mbasic"
+    bulk_max_rows: int = 2000
+    bulk_max_bytes: int = 262144
+    bulk_concurrency: int = 2
     playwright_timeout: float = 25.0
 
     @classmethod
@@ -114,6 +120,12 @@ class Settings:
             rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))),
             playwright_proxy=os.getenv("PLAYWRIGHT_PROXY", "").strip(),
             playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "25"))),
+            default_locale=os.getenv("DEFAULT_LOCALE", "en_US").strip() or "en_US",
+            default_locale_mode=os.getenv("DEFAULT_LOCALE_MODE", "normal").strip(),
+            default_transport=os.getenv("DEFAULT_TRANSPORT", "mbasic").strip(),
+            bulk_max_rows=max(1, int(os.getenv("BULK_MAX_ROWS", "2000"))),
+            bulk_max_bytes=max(1024, int(os.getenv("BULK_MAX_BYTES", "262144"))),
+            bulk_concurrency=max(1, int(os.getenv("BULK_CONCURRENCY", "2"))),
 
         )
 

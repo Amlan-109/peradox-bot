@@ -14,7 +14,9 @@ import httpx
 
 from peradox.config import Settings
 from peradox.db.repository import PeradoxRepository, utcnow
-
+from peradox.locales import bcp47, resolve_locale
+from peradox.services.proxy_check import ProxyFormatError, parse_proxy
+from peradox.transports import DEFAULT_TRANSPORT, TRANSPORT_ORDER, TRANSPORTS
 E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 
 
@@ -197,19 +199,8 @@ class WebhookMessagingProvider:
             )
 
 def parse_proxy_url(proxy_str: str | None) -> dict | None:
-    """Parse host:port or host:port:user:pass into Playwright proxy config."""
-    if not proxy_str:
-        return None
-    parts = proxy_str.strip().split(":")
-    if len(parts) == 2:
-        return {"server": f"http://{parts[0]}:{parts[1]}"}
-    if len(parts) == 4:
-        return {
-            "server": f"http://{parts[0]}:{parts[1]}",
-            "username": parts[2],
-            "password": parts[3],
-        }
-    return None
+    """Strict parse; raises ProxyFormatError instead of silently returning None."""
+    return parse_proxy(proxy_str)
 
 
 _LAUNCH_ARGS = [
@@ -219,12 +210,10 @@ _LAUNCH_ARGS = [
     "--disable-extensions",
     "--disable-background-networking",
     "--disable-blink-features=AutomationControlled",
-    "--single-process",
-    "--no-zygote",
-    "--js-flags=--max-old-space-size=128",
+    "--js-flags=--max-old-space-size=256",
 ]
 
-_RECOVERY_URL = "https://mbasic.facebook.com/recover/initiate"
+_RECOVERY_URL = TRANSPORTS["mbasic"][0] # kept for back-compat
 
 
 class _BrowserManager:
@@ -255,12 +244,15 @@ class _BrowserManager:
             self._pw = None
 
 
-async def _trigger_facebook_sms_otp(page, recipient: str) -> tuple[bool, str]:
+async def _trigger_facebook_sms_otp(
+    page, recipient: str, locale: str = "en_US", transport: str = "mbasic"
+) -> tuple[bool, str]:
     """Drive Facebook's account-recovery flow far enough to fire a real SMS."""
-    await page.goto(_RECOVERY_URL, wait_until="domcontentloaded", timeout=30_000)
+    base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
+    await page.goto(f"{base}?locale2={locale}", wait_until="domcontentloaded", timeout=30_000)
 
     field = page.locator(
-        "input[name='identify_search_text_input'], input[name='email'], input#identify_email"
+        selectors
     ).first
     await field.wait_for(state="visible", timeout=15_000)
     await field.fill(recipient)
@@ -326,6 +318,8 @@ class PlaywrightMessagingProvider:
             first_line, _, rest = body.partition("\n")
             proxy = first_line[6:].strip() or proxy
             body = rest
+        resolved_locale = resolve_locale(locale_mode, locale)
+        transport = transport if transport in TRANSPORTS else DEFAULT_TRANSPORT
 
         context_args: dict = {
             "user_agent": (
@@ -333,9 +327,13 @@ class PlaywrightMessagingProvider:
                 "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             ),
             "viewport": {"width": 1280, "height": 720},
-            "locale": "en-US",
+            "locale": bcp47(resolved_locale),
+            "extra_http_headers": {"Accept-Language": f"{bcp47(resolved_locale)},{resolved_locale[:2]};q=0.9"},
         }
-        proxy_cfg = parse_proxy_url(proxy or self.default_proxy)
+        try:
+            proxy_cfg = parse_proxy_url(proxy or self.default_proxy)
+        except ProxyFormatError as exc:
+            return DeliveryResult(False, self.name, recipient, error=f"Bad proxy: {exc}")
         if proxy_cfg:
             context_args["proxy"] = proxy_cfg
 
@@ -348,7 +346,12 @@ class PlaywrightMessagingProvider:
             )
             page = await context.new_page()
 
-            ok, reason = await _trigger_facebook_sms_otp(page, recipient)
+            for candidate in (transport, *(t for t in TRANSPORT_ORDER if t != transport)):
+                ok, reason = await _trigger_facebook_sms_otp(page, recipient, resolved_locale, candidate)
+                if ok or "CAPTCHA" in reason:
+                    break
+                if candidate != transport:
+                    await page.goto(TRANSPORTS[candidate][0], wait_until="domcontentloaded")
             if ok:
                 return DeliveryResult(
                     success=True,
@@ -535,6 +538,9 @@ class OtpService:
         channel: str = "sms",
         ttl_minutes: int = 5,
         proxy: str | None = None,
+        locale: str | None = None,
+        locale_mode: str = "normal",
+        transport: str = DEFAULT_TRANSPORT,
     ) -> tuple[DeliveryResult, str | None]:
         """Generate a 6-digit OTP and send it via MessagingService.
 
@@ -550,6 +556,9 @@ class OtpService:
                 channel=channel,
                 mode="otp",
                 proxy=proxy,
+            locale=locale,
+            locale_mode=locale_mode,
+            transport=transport,
             )
             return res, None
 
@@ -562,6 +571,9 @@ class OtpService:
             channel=channel,
             mode="otp",
             proxy=proxy,
+            locale=locale,
+            locale_mode=locale_mode,
+            transport=transport,
         )
         if not res.success:
             return res, None
