@@ -28,6 +28,7 @@ async def account_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = await ensure_user(update, context)
     if user is None:
         return
+    # Advisory gate: only a ban stops here.
     if not await check_channel_gate(update, context, user):
         return
 
@@ -103,10 +104,11 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def setkey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/setkey [KEY] handler."""
+    """/setkey [KEY] handler — reachable for brand-new users."""
     user = await ensure_user(update, context)
     if user is None:
         return
+    # Advisory only: never blocks, or new users cannot redeem.
     if not await check_channel_gate(update, context, user):
         return
 

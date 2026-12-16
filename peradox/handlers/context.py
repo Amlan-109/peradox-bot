@@ -85,10 +85,19 @@ async def _gate_cached(context: ContextTypes.DEFAULT_TYPE, user_id: int, setting
     return ok
 
 
+def _offer_once(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+    """True the first time this process offers the bonus to this user."""
+    shown: set[int] = context.bot_data.setdefault("gate_offer_shown", set())
+    if user_id in shown:
+        return False
+    shown.add(user_id)
+    return True
+
+
 async def check_channel_gate(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict[str, Any]
 ) -> bool:
-    """Advisory gate: never blocks, only nudges for the channel bonus near the wall."""
+    """Advisory gate. Returns False only for a banned user; otherwise always True."""
     svc = get_services(context)
     if user.get("is_banned"):
         await reply_target(
@@ -108,8 +117,10 @@ async def check_channel_gate(
     if not svc.settings.required_channel_url:
         return True
 
-    # Only nag when the wall is close.
+    # Only nag when the wall is close, and only once.
     if svc.subscriptions.trial_remaining(user) > 2:
+        return True
+    if not _offer_once(context, user["user_id"]):
         return True
 
     await reply_target(
@@ -118,7 +129,6 @@ async def check_channel_gate(
             user["language"],
             "trial_offer",
             bonus=svc.settings.channel_bonus,
-            bot_name=svc.settings.bot_name,
         ),
         reply_markup=build_channel_gate_keyboard(svc.settings.required_channel_url),
     )

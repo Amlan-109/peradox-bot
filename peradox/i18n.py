@@ -248,8 +248,8 @@ STRINGS: dict[str, dict[str, str]] = {
 }
 
 
-def t(lang: str, key: str, **kwargs: object) -> str:
+def t(lang: str, msg_key: str, **kwargs: object) -> str:
     """Lookup localized message template and format placeholders."""
     table = STRINGS.get(lang, STRINGS["en"])
-    template = table.get(key) or STRINGS["en"].get(key, key)
+    template = table.get(msg_key) or STRINGS["en"].get(msg_key, msg_key)
     return template.format(**kwargs) if kwargs else template
