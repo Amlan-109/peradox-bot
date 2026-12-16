@@ -10,6 +10,7 @@ from peradox.config import Settings
 from peradox.db.database import Database, POSTGRES_SCHEMA_STATEMENTS, _translate_placeholders
 from peradox.i18n import STRINGS, t
 from peradox.keyboards import (
+    BTN_AUTOCREATE,
     BTN_RECOVERY,
     build_admins_keyboard,
     build_channel_gate_keyboard,
@@ -31,8 +32,11 @@ def test_bilingual_string_parity() -> None:
 
 def test_keyboards_build() -> None:
     rk = build_main_reply_keyboard()
-    assert len(rk.keyboard) == 3
+    assert len(rk.keyboard) == 4
     assert rk.keyboard[0][0].text == BTN_RECOVERY
+    assert rk.keyboard[1][0].text == BTN_AUTOCREATE
+    assert rk.keyboard[1][0].style == "success"
+    assert rk.keyboard[2][0].style is None
     assert len(build_recovery_keyboard().inline_keyboard) == 4
     assert len(build_menu_keyboard().inline_keyboard) == 6
     assert len(build_help_keyboard().inline_keyboard) == 3
