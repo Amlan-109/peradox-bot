@@ -69,16 +69,13 @@ async def post_init(application: Application) -> None:
     )
     await application.bot.set_my_commands(USER_COMMANDS)
     logger.info(
-        "%s initialized (db=%s, provider=%s, admin=%s)",
+        "%s initialized (db=%s, provider=%s, admin=%s, gift=%s)",
         settings.bot_name,
         db.backend_name,
         settings.sms_provider,
         settings.admin_contact,
+        settings.gift_key_code,
     )
-
-    warm = getattr(application.bot_data["services"].messaging.provider, "warm", None)
-    if warm is not None:
-        application.create_task(warm())
 
 
 async def post_shutdown(application: Application) -> None:
@@ -138,6 +135,8 @@ def build_application(settings: Settings) -> Application:
     # Admin commands (@amlan110 / ADMIN_IDS)
     app.add_handler(CommandHandler("admin", admin.admin_cmd))
     app.add_handler(CommandHandler("genkey", admin.genkey_cmd))
+    app.add_handler(CommandHandler("giftkey", admin.giftkey_cmd))
+    app.add_handler(CommandHandler("revokegift", admin.revokegift_cmd))
     app.add_handler(CommandHandler("revokekey", admin.revokekey_cmd))
     app.add_handler(CommandHandler("payments", admin.payments_cmd))
     app.add_handler(CommandHandler("approve", admin.approve_payment_cmd))
@@ -152,6 +151,7 @@ def build_application(settings: Settings) -> Application:
     # Inline callback queries
     app.add_handler(CallbackQueryHandler(common.gate_verify_callback, pattern=r"^gate:verify$"))
     app.add_handler(CallbackQueryHandler(common.pref_callback, pattern=r"^pref:"))
+    app.add_handler(CallbackQueryHandler(common.help_callback, pattern=r"^help:"))
     app.add_handler(CallbackQueryHandler(account.sub_callback, pattern=r"^sub:"))
     app.add_handler(CallbackQueryHandler(account.files_callback, pattern=r"^files:"))
     app.add_handler(CallbackQueryHandler(messaging.contacts_callback, pattern=r"^contacts:"))
@@ -160,7 +160,6 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CallbackQueryHandler(settings_handlers.proxy_callback, pattern=r"^proxy:"))
     app.add_handler(CallbackQueryHandler(settings_handlers.language_callback, pattern=r"^lang:"))
     app.add_handler(CallbackQueryHandler(bulk.bulk_callback, pattern=r"^bulk:"))
-    app.add_handler(CallbackQueryHandler(common.help_callback, pattern=r"^help:"))
 
     # Document & text message handlers
     app.add_handler(MessageHandler(filters.Document.ALL, messaging.handle_bulk_document))

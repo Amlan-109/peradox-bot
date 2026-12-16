@@ -1,4 +1,4 @@
-"""Admin-only commands restricted to configured ADMIN_USERNAMES (@amlan110) and ADMIN_IDS."""
+"""Admin-only commands restricted to configured ADMIN_IDS and ADMIN_USERNAMES."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from peradox.services.exporter import write_users_csv
 def admin_only(
     func: Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, None]],
 ) -> Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, None]]:
-    """Decorator enforcing that caller matches ADMIN_IDS or ADMIN_USERNAMES."""
+    """Decorator enforcing that the caller matches ADMIN_IDS or ADMIN_USERNAMES."""
 
     @wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -46,9 +46,12 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"• Users: <b>{stats['total_users']}</b> | Active Keys: <b>{stats['active_keys']}</b>\n"
             f"• Pending Payments: <b>{stats['pending_payments']}</b>\n"
             f"• Opt-In Contacts: <b>{stats['total_contacts']}</b>\n"
+            f"• Gift Users: <b>{stats['gift_users']}</b>\n"
             f"• Sent: <b>{stats['total_sent']}</b> | Failed/Blocked: <b>{stats['total_failed']}</b>\n\n"
             f"<b>Commands:</b>\n"
             f"• <code>/genkey &lt;plan&gt; &lt;days&gt; [quota] [count]</code>\n"
+            f"• <code>/giftkey</code> — show the gift code, or grant it to a user\n"
+            f"• <code>/revokegift &lt;user_id&gt;</code>\n"
             f"• <code>/revokekey &lt;key&gt;</code>\n"
             f"• <code>/payments</code> — View pending payment requests\n"
             f"• <code>/approve &lt;req_id&gt; [plan] [days]</code>\n"
@@ -93,6 +96,75 @@ async def genkey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         update,
         f"🗝 <b>Generated {len(keys)} API Key(s)</b>\n• Plan: <b>{escape(plan)}</b> ({days}d, quota: {quota_label})\n\n{formatted}",
     )
+
+
+@admin_only
+async def giftkey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/giftkey [user_id] — show the gift code, or grant it straight to a user."""
+    svc = get_services(context)
+    code = svc.settings.gift_key_code
+
+    if not context.args:
+        count = await svc.repo.count_gifts()
+        await reply_target(
+            update,
+            (
+                f"🎁 <b>Gift Code</b>\n\n"
+                f"<code>{escape(code)}</code>\n\n"
+                f"• Redeemed by: <b>{count}</b> user(s)\n"
+                f"• Effect: unlimited use, no expiry, no channel prompt\n"
+                f"• Anyone holding it can claim it once with /setkey\n\n"
+                f"Grant directly: <code>/giftkey &lt;user_id&gt;</code>\n"
+                f"Revoke: <code>/revokegift &lt;user_id&gt;</code>"
+            ),
+        )
+        return
+
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+        await reply_target(update, "❌ Invalid user_id.")
+        return
+    target = await svc.repo.get_user(target_id)
+    if target is None:
+        await reply_target(update, "⚠️ User not found in database.")
+        return
+    if await svc.repo.redeem_gift(target_id, code):
+        await reply_target(update, f"🎁 Gift granted to <code>{target_id}</code>.")
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text="🎁 <b>Gift access activated.</b> Unlimited use, no expiry.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        await reply_target(update, f"⚠️ <code>{target_id}</code> already has gift access.")
+
+
+@admin_only
+async def revokegift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/revokegift <user_id>"""
+    if not context.args:
+        await reply_target(update, "❌ Usage: <code>/revokegift &lt;user_id&gt;</code>")
+        return
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+        await reply_target(update, "❌ Invalid user_id.")
+        return
+    svc = get_services(context)
+    if await svc.repo.revoke_gift(target_id):
+        await reply_target(update, f"🚫 Gift access removed from <code>{target_id}</code>.")
+        try:
+            await context.bot.send_message(
+                chat_id=target_id, text="🚫 Gift access removed. Back to normal quota."
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        await reply_target(update, f"⚠️ <code>{target_id}</code> has no gift access.")
 
 
 @admin_only
@@ -264,12 +336,15 @@ async def user_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if target is None:
         await reply_target(update, "⚠️ User not found.")
         return
+    gift = await svc.repo.has_gift(target_id)
     await reply_target(
         update,
         (
             f"👤 <b>User {target['user_id']}</b> (@{escape(target['username'] or 'none')})\n"
             f"• Name: {escape(target['full_name'] or '')}\n"
             f"• Trial Used: {target['trial_used']} | Bonus: {target['bonus_credits']}\n"
+            f"• Channel Bonus: {'yes' if target['channel_bonus_granted'] else 'no'}\n"
+            f"• Gift: {'yes' if gift else 'no'}\n"
             f"• Active Key: <code>{escape(target['active_key'] or 'None')}</code>\n"
             f"• Sent: {target['total_sent']} | Failed: {target['total_failed']}\n"
             f"• Banned: {bool(target['is_banned'])}"
@@ -288,6 +363,7 @@ async def global_stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             f"📈 <b>{escape(svc.settings.bot_name)} Global Stats</b>\n"
             f"• Total Users: <b>{s['total_users']}</b>\n"
             f"• Active Keys: <b>{s['active_keys']}</b> | Unused Keys: <b>{s['unused_keys']}</b>\n"
+            f"• Gift Users: <b>{s['gift_users']}</b>\n"
             f"• Pending Payments: <b>{s['pending_payments']}</b>\n"
             f"• Opted-In Contacts: <b>{s['total_contacts']}</b>\n"
             f"• Messages Sent: <b>{s['total_sent']}</b>\n"

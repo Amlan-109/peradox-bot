@@ -48,7 +48,7 @@ def clear_pending_state(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def ensure_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> dict[str, Any] | None:
-    """Upsert Telegram user into SQLite and return user row."""
+    """Upsert Telegram user into the database and return the user row."""
     tg_user = update.effective_user
     if tg_user is None:
         return None
@@ -69,23 +69,26 @@ async def reply_target(update: Update, text: str, **kwargs: Any):
         return await update.effective_message.reply_text(text, **kwargs)
     return None
 
+
 _GATE_TTL = 300.0
 
 
-async def _gate_cached(context: ContextTypes.DEFAULT_TYPE, user_id: int, settings, username: str | None = None) -> bool:
+async def _gate_cached(context: ContextTypes.DEFAULT_TYPE, user_id: int, settings) -> bool:
     """Cache channel membership for 5 minutes; Telegram is the bottleneck."""
     cache: dict[int, tuple[bool, float]] = context.bot_data.setdefault("gate_cache", {})
     hit = cache.get(user_id)
     now = time.monotonic()
     if hit is not None and now - hit[1] < _GATE_TTL:
         return hit[0]
-    ok = await is_channel_member(context.bot, user_id, settings, username)
+    ok = await is_channel_member(context.bot, user_id, settings)
     cache[user_id] = (ok, now)
     return ok
+
+
 async def check_channel_gate(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict[str, Any]
 ) -> bool:
-    """Enforce official channel membership when REQUIRED_CHANNEL_ID is configured."""
+    """Advisory gate: never blocks, only nudges for the channel bonus near the wall."""
     svc = get_services(context)
     if user.get("is_banned"):
         await reply_target(
@@ -94,22 +97,38 @@ async def check_channel_gate(
         )
         return False
 
-    ok = await _gate_cached(context, user["user_id"], svc.settings, user.get("username"))
-    if ok:
+    if not svc.settings.required_channel_id:
+        return True
+    if svc.settings.is_admin_id(user["user_id"]):
+        return True
+    if user.get("channel_bonus_granted"):
+        return True
+    if await _gate_cached(context, user["user_id"], svc.settings):
+        return True
+    if not svc.settings.required_channel_url:
+        return True
+
+    # Only nag when the wall is close.
+    if svc.subscriptions.trial_remaining(user) > 2:
         return True
 
     await reply_target(
         update,
-        t(user["language"], "channel_required", bot_name=svc.settings.bot_name),
+        t(
+            user["language"],
+            "trial_offer",
+            bonus=svc.settings.channel_bonus,
+            bot_name=svc.settings.bot_name,
+        ),
         reply_markup=build_channel_gate_keyboard(svc.settings.required_channel_url),
     )
-    return False
+    return True
 
 
 async def check_and_prompt_quota(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict[str, Any]
 ) -> QuotaDecision | None:
-    """Check user's quota; if blocked, send the appropriate prompt and return None."""
+    """Check quota; if blocked, send the matching prompt and return None."""
     svc = get_services(context)
     decision = await svc.subscriptions.check_quota(user)
     if decision.allowed:
@@ -128,6 +147,7 @@ async def check_and_prompt_quota(
                 "trial_exhausted",
                 price=svc.settings.weekly_plan_price_label,
                 admin=svc.settings.admin_contact,
+                channel=svc.settings.required_channel_url or svc.settings.admin_contact,
             ),
             reply_markup=build_paywall_keyboard(svc.settings.weekly_plan_price_label),
         )

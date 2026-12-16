@@ -33,9 +33,19 @@ async def account_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     svc = get_services(context)
     active_key = await svc.subscriptions.get_active_subscription(user)
-    trial_left = max(0, svc.settings.free_trial_limit - int(user["trial_used"]))
+    gift = await svc.repo.has_gift(user["user_id"])
+    is_admin = svc.settings.is_admin_id(user["user_id"])
+    trial_left = svc.subscriptions.trial_remaining(user)
 
-    if active_key:
+    if is_admin:
+        plan_block = "• Plan: <b>Admin</b>\n• Quota: <b>Unlimited</b>"
+    elif gift:
+        plan_block = (
+            f"• Plan: <b>Gift</b>\n"
+            f"• Key: <code>{escape(svc.settings.gift_key_code)}</code>\n"
+            f"• Quota: <b>Unlimited</b>"
+        )
+    elif active_key:
         limit_str = "Unlimited" if active_key["quota_limit"] is None else str(active_key["quota_limit"])
         plan_block = (
             f"• Plan: <b>{escape(active_key['plan_name'])}</b>\n"
@@ -65,7 +75,7 @@ async def account_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/log or 📜 History handler."""
+    """/log or History handler."""
     user = await ensure_user(update, context)
     if user is None:
         return
@@ -114,13 +124,20 @@ async def process_key_redemption(
     user: dict,
     raw_key: str,
 ) -> None:
-    """Redeem a submitted API key and reply with localized outcome."""
+    """Redeem a submitted API key or the gift code, and reply with the outcome."""
     svc = get_services(context)
     ok, status, key_row = await svc.subscriptions.redeem_key(user["user_id"], raw_key)
     clear_pending_state(context)
     lang = user["language"]
 
     if ok and key_row:
+        if status == "gift":
+            await reply_target(
+                update,
+                t(lang, "gift_redeemed", key=escape(key_row["key_code"])),
+                reply_markup=build_main_reply_keyboard(),
+            )
+            return
         quota_label = "Unlimited" if key_row["quota_limit"] is None else str(key_row["quota_limit"])
         await reply_target(
             update,
@@ -141,6 +158,7 @@ async def process_key_redemption(
         "revoked": "key_revoked",
         "already_used": "key_used",
         "expired": "key_expired",
+        "gift_already": "gift_already",
     }
     await reply_target(
         update,
@@ -170,7 +188,7 @@ async def start_buy_key_flow(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def handle_payment_tx_input(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict, tx_ref: str
 ) -> None:
-    """Persist user payment reference and notify admins if ADMIN_IDS are configured."""
+    """Persist the user's payment reference and notify admins."""
     svc = get_services(context)
     req = await svc.repo.create_payment_request(
         user_id=user["user_id"],
@@ -208,7 +226,7 @@ async def handle_payment_tx_input(
 
 
 async def files_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/files or 📁 Delivery Reports menu."""
+    """/files or Delivery Reports menu."""
     user = await ensure_user(update, context)
     if user is None:
         return
@@ -222,7 +240,7 @@ async def files_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def files_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Generate and send CSV reports for sent logs, failed logs, or opt-in contacts."""
+    """Generate and send CSV reports for sent logs, failed logs, or contacts."""
     query = update.callback_query
     if query is None or not query.data:
         return

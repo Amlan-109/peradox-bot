@@ -1,4 +1,4 @@
-"""Bulk recovery run: worker pool, progress, per-number timeout, failed file."""
+"""Bulk recovery run: worker pool, progress, pre-flight quota, failed file."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from peradox.handlers.context import (
     get_services,
     reply_target,
 )
+from peradox.i18n import t
 from peradox.keyboards import (
     build_bulk_done_keyboard,
     build_bulk_running_keyboard,
@@ -87,9 +88,15 @@ async def run_bulk(
 
     decision = await svc.subscriptions.check_quota(user, skip_rate=True)
     if not decision.allowed:
-        await reply_target(update, "⚠️ No quota left for a batch.")
+        await reply_target(update, t(user["language"], "quota_preflight_blocked"))
         return
     budget = decision.remaining
+
+    if budget is not None and len(numbers) > budget:
+        await reply_target(
+            update,
+            t(user["language"], "quota_preflight", have=budget, want=len(numbers)),
+        )
 
     context.user_data["bulk_cancel"] = False
     context.user_data["bulk_failures"] = []

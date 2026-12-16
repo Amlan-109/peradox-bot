@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS users (
     recovery_mode TEXT NOT NULL DEFAULT 'normal',
     recovery_locale TEXT,
     active_mode TEXT NOT NULL DEFAULT 'fb_official',
+    channel_bonus_granted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -46,6 +47,13 @@ CREATE TABLE IF NOT EXISTS api_keys (
     expires_at TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (redeemed_by) REFERENCES users(user_id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS gift_redemptions (
+    user_id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL,
+    redeemed_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS contacts (
@@ -141,6 +149,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
         recovery_mode TEXT NOT NULL DEFAULT 'normal',
         recovery_locale TEXT,
         active_mode TEXT NOT NULL DEFAULT 'fb_official',
+        channel_bonus_granted INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )
@@ -158,6 +167,13 @@ POSTGRES_SCHEMA_STATEMENTS = [
         redeemed_at TEXT,
         expires_at TEXT,
         created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gift_redemptions (
+        user_id BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+        code TEXT NOT NULL,
+        redeemed_at TEXT NOT NULL
     )
     """,
     """
@@ -237,12 +253,14 @@ SETTING_COLUMNS = [
     ("recovery_mode", "TEXT NOT NULL DEFAULT 'normal'"),
     ("recovery_locale", "TEXT"),
     ("active_mode", "TEXT NOT NULL DEFAULT 'fb_official'"),
+    ("channel_bonus_granted", "INTEGER NOT NULL DEFAULT 0"),
 ]
 LOG_COLUMNS = [
     ("locale", "TEXT"),
     ("transport", "TEXT"),
     ("batch_id", "TEXT"),
 ]
+
 
 async def _migrate(raw: Any, backend: str) -> None:
     """Add settings and log-evidence columns to pre-existing databases (idempotent)."""

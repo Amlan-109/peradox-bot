@@ -94,6 +94,21 @@ class PeradoxRepository:
         )
         await self.conn.commit()
 
+    async def grant_channel_bonus(self, user_id: int, amount: int) -> bool:
+        """Credit the one-time channel bonus. Returns False if already granted."""
+        count = await self.conn.execute(
+            """
+            UPDATE users
+            SET channel_bonus_granted = 1,
+                bonus_credits = bonus_credits + ?,
+                updated_at = ?
+            WHERE user_id = ? AND channel_bonus_granted = 0
+            """,
+            (amount, utcnow_iso(), user_id),
+        )
+        await self.conn.commit()
+        return count > 0
+
     async def increment_user_delivery(self, user_id: int, success: bool) -> None:
         col = "total_sent" if success else "total_failed"
         await self.conn.execute(
@@ -106,6 +121,7 @@ class PeradoxRepository:
         return await self.conn.fetchall(
             "SELECT * FROM users ORDER BY created_at DESC LIMIT ?", (limit,)
         )
+
     async def get_settings(self, user_id: int) -> dict[str, Any]:
         row = await self.conn.fetchone(
             "SELECT proxy_mode, proxy_url, recovery_mode, recovery_locale, active_mode "
@@ -113,6 +129,7 @@ class PeradoxRepository:
             (user_id,),
         )
         return row or {}
+
     async def set_setting(self, user_id: int, key: str, value: str | None) -> None:
         if key not in SETTING_KEYS:
             raise ValueError(f"unknown setting: {key}")
@@ -121,6 +138,7 @@ class PeradoxRepository:
             (value, utcnow_iso(), user_id),
         )
         await self.conn.commit()
+
     async def resolve_proxy(self, user_id: int, server_default: str | None) -> str | None:
         s = await self.get_settings(user_id)
         mode = s.get("proxy_mode", "direct")
@@ -129,6 +147,38 @@ class PeradoxRepository:
         if mode == "server_default":
             return server_default
         return None
+
+    # ------------------------------------------------------------------
+    # Gift access
+    # ------------------------------------------------------------------
+    async def has_gift(self, user_id: int) -> bool:
+        row = await self.conn.fetchone(
+            "SELECT 1 AS ok FROM gift_redemptions WHERE user_id = ?", (user_id,)
+        )
+        return row is not None
+
+    async def redeem_gift(self, user_id: int, code: str) -> bool:
+        """Grant gift access. Returns False if the user already has it."""
+        if await self.has_gift(user_id):
+            return False
+        await self.conn.execute(
+            "INSERT INTO gift_redemptions (user_id, code, redeemed_at) VALUES (?, ?, ?)",
+            (user_id, code, utcnow_iso()),
+        )
+        await self.conn.commit()
+        return True
+
+    async def revoke_gift(self, user_id: int) -> bool:
+        count = await self.conn.execute(
+            "DELETE FROM gift_redemptions WHERE user_id = ?", (user_id,)
+        )
+        await self.conn.commit()
+        return count > 0
+
+    async def count_gifts(self) -> int:
+        row = await self.conn.fetchone("SELECT COUNT(*) AS cnt FROM gift_redemptions")
+        return int(row["cnt"]) if row else 0
+
     # ------------------------------------------------------------------
     # API Keys & Subscriptions
     # ------------------------------------------------------------------
@@ -203,6 +253,8 @@ class PeradoxRepository:
                 f"UPDATE users SET bonus_credits = {fn}(0, bonus_credits - 1), updated_at = ? WHERE user_id = ?",
                 (now, user_id),
             )
+        elif source in {"admin", "gift"}:
+            return
         else:
             await self.conn.execute(
                 "UPDATE users SET trial_used = trial_used + 1, updated_at = ? WHERE user_id = ?",
@@ -462,6 +514,7 @@ class PeradoxRepository:
             "total_contacts": "SELECT COUNT(*) AS cnt FROM contacts WHERE consent_status = 'opted_in'",
             "total_sent": "SELECT COUNT(*) AS cnt FROM message_logs WHERE status = 'sent'",
             "total_failed": "SELECT COUNT(*) AS cnt FROM message_logs WHERE status != 'sent'",
+            "gift_users": "SELECT COUNT(*) AS cnt FROM gift_redemptions",
         }
         for name, sql in queries.items():
             row = await self.conn.fetchone(sql)

@@ -26,7 +26,7 @@ from peradox.services.channel_gate import is_channel_member
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/start and /menu handler."""
+    """/start handler."""
     clear_pending_state(context)
     user = await ensure_user(update, context)
     if user is None:
@@ -128,7 +128,7 @@ async def timezone_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def gate_verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle '✅ I Have Joined' inline callback."""
+    """Handle '✅ I Have Joined': confirm membership and credit the one-time bonus."""
     query = update.callback_query
     if query is None:
         return
@@ -137,17 +137,29 @@ async def gate_verify_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if user is None:
         return
     svc = get_services(context)
-    if await is_channel_member(context.bot, user["user_id"], svc.settings, user.get("username")):
+
+    if not await is_channel_member(context.bot, user["user_id"], svc.settings):
+        await reply_target(update, t(user["language"], "channel_still_missing"))
+        return
+
+    granted = await svc.repo.grant_channel_bonus(user["user_id"], svc.settings.channel_bonus)
+    if granted:
+        await query.edit_message_text(
+            t(
+                user["language"],
+                "channel_bonus_granted",
+                bonus=svc.settings.channel_bonus,
+                bot_name=svc.settings.bot_name,
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+    else:
         await query.edit_message_text(
             t(user["language"], "channel_verified", bot_name=svc.settings.bot_name),
             parse_mode=ParseMode.HTML,
         )
-        await send_main_hub(update, context, user)
-    else:
-        await reply_target(
-            update,
-            t(user["language"], "channel_still_missing"),
-        )
+    fresh = await svc.repo.get_user(user["user_id"])
+    await send_main_hub(update, context, fresh or user)
 
 
 async def pref_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

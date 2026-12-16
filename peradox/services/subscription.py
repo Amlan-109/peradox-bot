@@ -1,11 +1,11 @@
-"""API key, subscription plan, and quota enforcement service."""
+"""API key, subscription plan, quota, admin bypass, and gift access service."""
 
 from __future__ import annotations
 
 import secrets
 import string
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from peradox.config import Settings
@@ -17,7 +17,7 @@ class QuotaDecision:
     """Result of checking whether a user may send another request."""
 
     allowed: bool
-    source: str  # "api_key" | "bonus" | "trial" | "blocked"
+    source: str  # "admin" | "gift" | "api_key" | "bonus" | "trial" | "blocked"
     remaining: int | None
     key_code: str | None = None
     reason: str = ""
@@ -55,9 +55,31 @@ class SubscriptionService:
             created_by=created_by,
         )
 
-    async def redeem_key(self, user_id: int, raw_key: str) -> tuple[bool, str, dict[str, Any] | None]:
-        """Validate and bind an API key to a user account."""
+    def _gift_row(self, user_id: int) -> dict[str, Any]:
+        """Synthetic key row so gift access flows through the normal display path."""
+        return {
+            "key_code": self.settings.gift_key_code,
+            "plan_name": "gift",
+            "duration_days": 3650,
+            "quota_limit": None,
+            "quota_used": 0,
+            "is_revoked": 0,
+            "redeemed_by": user_id,
+            "expires_at": (utcnow() + timedelta(days=3650)).isoformat(),
+        }
+
+    async def redeem_key(
+        self, user_id: int, raw_key: str
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Validate and bind an API key, or the shared gift code."""
         key_code = raw_key.strip().upper()
+
+        if key_code == self.settings.gift_key_code:
+            if await self.repo.has_gift(user_id):
+                return False, "gift_already", self._gift_row(user_id)
+            await self.repo.redeem_gift(user_id, key_code)
+            return True, "gift", self._gift_row(user_id)
+
         key = await self.repo.get_api_key(key_code)
         if key is None:
             return False, "invalid", None
@@ -80,9 +102,11 @@ class SubscriptionService:
         return True, "activated", updated
 
     async def get_active_subscription(self, user: dict[str, Any]) -> dict[str, Any] | None:
-        """Return active, non-expired, non-revoked API key dict for the user if any."""
+        """Return the active, non-expired, non-revoked API key for the user if any."""
         key_code = user.get("active_key")
         if not key_code:
+            return None
+        if key_code == self.settings.gift_key_code:
             return None
         key = await self.repo.get_api_key(key_code)
         if not key or key["is_revoked"] or key["redeemed_by"] != user["user_id"]:
@@ -95,16 +119,20 @@ class SubscriptionService:
             return None
         return key
 
+    def trial_remaining(self, user: dict[str, Any]) -> int:
+        """Free trial plus channel bonus still available."""
+        left = self.settings.free_trial_limit - int(user.get("trial_used", 0))
+        return max(0, left) + int(user.get("bonus_credits", 0))
+
     async def check_quota(
         self, user: dict[str, Any], skip_rate: bool = False
     ) -> QuotaDecision:
-        """Determine whether the user has remaining quota (API key -> bonus -> free trial).
-
-        `skip_rate` bypasses the per-minute gate; pooled bulk runs read the budget
-        once up front and then spend it locally instead of re-counting every number.
-        """
+        """Resolve entitlement: banned -> admin -> rate -> gift -> key -> bonus -> trial."""
         if user.get("is_banned"):
             return QuotaDecision(allowed=False, source="blocked", remaining=0, reason="banned")
+
+        if self.settings.is_admin_id(user["user_id"]):
+            return QuotaDecision(allowed=True, source="admin", remaining=None)
 
         if not skip_rate:
             one_min_ago = (utcnow() - timedelta(minutes=1)).isoformat()
@@ -113,6 +141,9 @@ class SubscriptionService:
                 return QuotaDecision(
                     allowed=False, source="blocked", remaining=0, reason="rate_limited"
                 )
+
+        if await self.repo.has_gift(user["user_id"]):
+            return QuotaDecision(allowed=True, source="gift", remaining=None)
 
         active_key = await self.get_active_subscription(user)
         if active_key is not None:
@@ -137,6 +168,6 @@ class SubscriptionService:
 
     async def consume(self, user_id: int, decision: QuotaDecision) -> None:
         """Consume one request unit after an authorized send attempt."""
-        if not decision.allowed or decision.source == "blocked":
+        if not decision.allowed or decision.source in {"blocked", "admin", "gift"}:
             return
         await self.repo.consume_quota(user_id, decision.source, decision.key_code)

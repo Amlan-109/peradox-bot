@@ -40,10 +40,21 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         "channel_still_missing": "❌ No membership detected. Join, then retry.",
         "channel_verified": "✅ Channel verified. Welcome to {bot_name}.",
-        "trial_exhausted": (
-            "⟨ LIMIT ⟩ ── FREE QUOTA SPENT\n"
+        "channel_bonus_granted": (
+            "⟨ BONUS ⟩ ── +{bonus} UNLOCKED\n"
             "▚▞▚▞▚▞▚▞▚▞▚▞▚▞▚▞\n\n"
-            "Upgrade for bulk CSV, OTP delivery and reports.\n\n"
+            "Thanks for joining. Extra uses credited to your trial."
+        ),
+        "trial_offer": (
+            "⟨ OFFER ⟩ ── +{bonus} FREE\n"
+            "▚▞▚▞▚▞▚▞▚▞▚▞▚▞▚▞\n\n"
+            "Running low. Join the channel for <b>{bonus}</b> more uses, free."
+        ),
+        "trial_exhausted": (
+            "⟨ LIMIT ⟩ ── QUOTA SPENT\n"
+            "▚▞▚▞▚▞▚▞▚▞▚▞▚▞▚▞\n\n"
+            "Channel bonus still unclaimed? Join: {channel}\n\n"
+            "Or upgrade for bulk CSV, OTP delivery and reports.\n\n"
             "💎 <b>{price}</b>\n👉 {admin}"
         ),
         "rate_limited": "⏳ Rate gate hit. Wait a minute.",
@@ -87,6 +98,18 @@ STRINGS: dict[str, dict[str, str]] = {
         "key_revoked": "🚫 Key revoked.",
         "key_used": "⚠️ Key bound to another account.",
         "key_expired": "⌛ Key expired.",
+        "gift_redeemed": (
+            "🎁 <b>GIFT ACCESS ACTIVE</b>\n\n"
+            "• Key: <code>{key}</code>\n"
+            "• Quota: <b>Unlimited</b>\n"
+            "• Expiry: <b>none</b>"
+        ),
+        "gift_already": "🎁 Gift access is already active on this account.",
+        "quota_preflight": (
+            "⚠️ Batch is <b>{want}</b> numbers, you have <b>{have}</b> left. "
+            "It will stop when the quota runs out."
+        ),
+        "quota_preflight_blocked": "⚠️ No quota left for a batch.",
         "ask_payment_tx": (
             "⟨ PAY ⟩ ── <b>{price}</b>\n\n"
             "1. Contact {admin}.\n"
@@ -138,10 +161,21 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         "channel_still_missing": "❌ মেম্বারশিপ পাওয়া যায়নি। জয়েন করে আবার চেষ্টা করুন।",
         "channel_verified": "✅ চ্যানেল যাচাই সম্পন্ন। {bot_name}-এ স্বাগতম।",
-        "trial_exhausted": (
-            "⟨ LIMIT ⟩ ── ফ্রি কোটা শেষ\n"
+        "channel_bonus_granted": (
+            "⟨ BONUS ⟩ ── +{bonus} আনলক\n"
             "▚▞▚▞▚▞▚▞▚▞▚▞▚▞▚▞\n\n"
-            "বাল্ক CSV, OTP ও রিপোর্টের জন্য আপগ্রেড করুন।\n\n"
+            "জয়েন করার জন্য ধন্যবাদ। অতিরিক্ত ব্যবহার যোগ হয়েছে।"
+        ),
+        "trial_offer": (
+            "⟨ OFFER ⟩ ── +{bonus} ফ্রি\n"
+            "▚▞▚▞▚▞▚▞▚▞▚▞▚▞▚▞\n\n"
+            "কোটা কমছে। চ্যানেলে জয়েন করলে আরও <b>{bonus}</b> ফ্রি ব্যবহার পাবেন।"
+        ),
+        "trial_exhausted": (
+            "⟨ LIMIT ⟩ ── কোটা শেষ\n"
+            "▚▞▚▞▚▞▚▞▚▞▚▞▚▞▚▞\n\n"
+            "চ্যানেল বোনাস এখনো নেননি? জয়েন করুন: {channel}\n\n"
+            "অথবা বাল্ক CSV, OTP ও রিপোর্টের জন্য আপগ্রেড করুন।\n\n"
             "💎 <b>{price}</b>\n👉 {admin}"
         ),
         "rate_limited": "⏳ রেট লিমিট। এক মিনিট অপেক্ষা করুন।",
@@ -185,6 +219,18 @@ STRINGS: dict[str, dict[str, str]] = {
         "key_revoked": "🚫 কী বাতিল হয়েছে।",
         "key_used": "⚠️ কী অন্য অ্যাকাউন্টে বাঁধা।",
         "key_expired": "⌛ কী-এর মেয়াদ শেষ।",
+        "gift_redeemed": (
+            "🎁 <b>গিফট অ্যাক্সেস চালু</b>\n\n"
+            "• কী: <code>{key}</code>\n"
+            "• কোটা: <b>আনলিমিটেড</b>\n"
+            "• মেয়াদ: <b>নেই</b>"
+        ),
+        "gift_already": "🎁 এই অ্যাকাউন্টে গিফট অ্যাক্সেস আগেই চালু আছে।",
+        "quota_preflight": (
+            "⚠️ ব্যাচে <b>{want}</b> নম্বর, আপনার আছে <b>{have}</b>। "
+            "কোটা শেষ হলে থেমে যাবে।"
+        ),
+        "quota_preflight_blocked": "⚠️ ব্যাচের জন্য কোটা নেই।",
         "ask_payment_tx": (
             "⟨ PAY ⟩ ── <b>{price}</b>\n\n"
             "১. {admin}-এর সাথে যোগাযোগ করুন।\n"
