@@ -105,6 +105,7 @@ def build_application(settings: Settings) -> Application:
     app = (
         Application.builder()
         .token(settings.bot_token)
+        .concurrent_updates(True)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
@@ -113,7 +114,8 @@ def build_application(settings: Settings) -> Application:
 
     # User command
     app.add_handler(CommandHandler("proxy", messaging.proxy_cmd))
-    app.add_handler(CommandHandler(["start", "menu"], common.start_cmd))
+    app.add_handler(CommandHandler("start", common.start_cmd))
+    app.add_handler(CommandHandler("menu", messaging.menu_cmd))
     app.add_handler(CommandHandler(["back", "cancel"], common.back_or_cancel_cmd))
     app.add_handler(CommandHandler("help", common.help_cmd))
     app.add_handler(CommandHandler("status", account.account_cmd))

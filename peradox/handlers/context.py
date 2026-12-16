@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 from telegram import Update
@@ -68,7 +69,19 @@ async def reply_target(update: Update, text: str, **kwargs: Any):
         return await update.effective_message.reply_text(text, **kwargs)
     return None
 
+_GATE_TTL = 300.0
 
+
+async def _gate_cached(context: ContextTypes.DEFAULT_TYPE, user_id: int, settings) -> bool:
+    """Cache channel membership for 5 minutes; Telegram is the bottleneck."""
+    cache: dict[int, tuple[bool, float]] = context.bot_data.setdefault("gate_cache", {})
+    hit = cache.get(user_id)
+    now = time.monotonic()
+    if hit is not None and now - hit[1] < _GATE_TTL:
+        return hit[0]
+    ok = await is_channel_member(context.bot, user_id, settings)
+    cache[user_id] = (ok, now)
+    return ok
 async def check_channel_gate(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict[str, Any]
 ) -> bool:
@@ -81,7 +94,7 @@ async def check_channel_gate(
         )
         return False
 
-    ok = await is_channel_member(context.bot, user["user_id"], svc.settings)
+    ok = await _gate_cached(context, user["user_id"], svc.settings)
     if ok:
         return True
 
@@ -124,21 +137,10 @@ async def check_and_prompt_quota(
 async def send_main_hub(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict[str, Any]
 ) -> None:
-    """Send the main reply keyboard and hub welcome card."""
-    from peradox.keyboards import build_hub_inline_keyboard
-    from peradox.handlers.messaging import mode_label as _mode_label
-
+    """Send the welcome card and main reply keyboard in a single message."""
     svc = get_services(context)
-    lang = user["language"]
-    stored = await svc.repo.get_settings(user["user_id"])
-    label = _mode_label(stored.get("active_mode"))
     await reply_target(
         update,
-        t(lang, "main_menu"),
+        t(user["language"], "main_menu", bot_name=svc.settings.bot_name),
         reply_markup=build_main_reply_keyboard(),
-    )
-    await reply_target(
-        update,
-        t(lang, "welcome_hub", bot_name=svc.settings.bot_name),
-        reply_markup=build_hub_inline_keyboard(label),
     )

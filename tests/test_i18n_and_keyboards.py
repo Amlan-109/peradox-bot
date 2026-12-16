@@ -10,10 +10,14 @@ from peradox.config import Settings
 from peradox.db.database import Database, POSTGRES_SCHEMA_STATEMENTS, _translate_placeholders
 from peradox.i18n import STRINGS, t
 from peradox.keyboards import (
+    BTN_RECOVERY,
+    build_admins_keyboard,
     build_channel_gate_keyboard,
-    build_hub_inline_keyboard,
+    build_help_keyboard,
     build_main_reply_keyboard,
+    build_menu_keyboard,
     build_paywall_keyboard,
+    build_recovery_keyboard,
 )
 from tests.test_database_and_keys import make_settings
 
@@ -27,13 +31,14 @@ def test_bilingual_string_parity() -> None:
 
 def test_keyboards_build() -> None:
     rk = build_main_reply_keyboard()
-    assert len(rk.keyboard) == 7
-    hub = build_hub_inline_keyboard()
-    assert len(hub.inline_keyboard) == 3
-    gate = build_channel_gate_keyboard("https://t.me/example")
-    assert len(gate.inline_keyboard) == 2
-    pay = build_paywall_keyboard("$10 USDT / Weekly")
-    assert len(pay.inline_keyboard) == 3
+    assert len(rk.keyboard) == 3
+    assert rk.keyboard[0][0].text == BTN_RECOVERY
+    assert len(build_recovery_keyboard().inline_keyboard) == 4
+    assert len(build_menu_keyboard().inline_keyboard) == 6
+    assert len(build_help_keyboard().inline_keyboard) == 3
+    assert len(build_admins_keyboard().inline_keyboard) == 3
+    assert len(build_channel_gate_keyboard("https://t.me/example").inline_keyboard) == 2
+    assert len(build_paywall_keyboard("$10 USDT / Weekly").inline_keyboard) == 3
 
 
 def test_build_application_requires_real_token(tmp_path: Path) -> None:

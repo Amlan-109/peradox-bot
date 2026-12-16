@@ -16,6 +16,8 @@ from peradox.handlers.context import (
 )
 from peradox.i18n import t
 from peradox.keyboards import (
+    build_admins_keyboard,
+    build_help_keyboard,
     build_main_reply_keyboard,
     build_provider_channel_keyboard,
     build_timezone_keyboard,
@@ -54,8 +56,28 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply_target(
         update,
         t(user["language"], "help_text", bot_name=svc.settings.bot_name),
-        reply_markup=build_main_reply_keyboard(),
+        reply_markup=build_help_keyboard(),
     )
+
+
+async def help_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Render the admin roster in place."""
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    await query.answer()
+    user = await ensure_user(update, context)
+    if user is None:
+        return
+    text = t(user["language"], "help_admins")
+    markup = build_admins_keyboard()
+    if query.message is not None:
+        try:
+            await query.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    await reply_target(update, text, reply_markup=markup)
 
 
 async def toggle_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

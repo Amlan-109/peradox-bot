@@ -17,12 +17,15 @@ from peradox.handlers.context import (
     reply_target,
     send_main_hub,
 )
+from peradox.i18n import t
 from peradox.keyboards import (
     build_contacts_keyboard,
     build_language_keyboard,
     build_main_reply_keyboard,
+    build_menu_keyboard,
     build_otp_keyboard,
     build_proxy_keyboard,
+    build_recovery_keyboard,
 )
 from peradox.locales import LOCALE_CODES
 from peradox.services.messaging import ProxyFormatError, normalize_e164, parse_proxy_url
@@ -165,7 +168,24 @@ async def bulk_sms_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def recovery_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Recovery hub: single number or batch."""
+    """Recovery hub: routing controls plus the two senders."""
+    user = await ensure_user(update, context)
+    if user is None:
+        return
+    if not await check_channel_gate(update, context, user):
+        return
+    clear_pending_state(context)
+    svc = get_services(context)
+    stored = await svc.repo.get_settings(user["user_id"])
+    await reply_target(
+        update,
+        t(user["language"], "recovery_title"),
+        reply_markup=build_recovery_keyboard(mode_label(stored.get("active_mode"))),
+    )
+
+
+async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Everything that is not a primary service."""
     user = await ensure_user(update, context)
     if user is None:
         return
@@ -174,16 +194,8 @@ async def recovery_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     clear_pending_state(context)
     await reply_target(
         update,
-        "🛰 <b>Recovery</b>\n\nSend one number, or run a batch.",
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("🚀 Single", callback_data="nav:single_sms"),
-                    InlineKeyboardButton("⚡ Bulk", callback_data="nav:bulk_sms"),
-                ],
-                [InlineKeyboardButton("☰ Menu", callback_data="nav:home")],
-            ]
-        ),
+        t(user["language"], "menu_title"),
+        reply_markup=build_menu_keyboard(),
     )
 
 
@@ -261,6 +273,7 @@ async def otp_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Route `nav:*` inline buttons."""
     from peradox.handlers.account import account_cmd, files_cmd, history_cmd
+    from peradox.handlers.common import provider_channel_menu, timezone_menu, toggle_language
 
     query = update.callback_query
     if query is None or not query.data:
@@ -268,11 +281,13 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await query.answer()
     target = query.data.split(":", 1)[1]
 
-    if target in {"home", "back"}:
+    if target in {"home", "back", "menu"}:
         clear_pending_state(context)
         user = await ensure_user(update, context)
         if user:
-            await send_main_hub(update, context, user)
+            await menu_cmd(update, context)
+    elif target == "recovery":
+        await recovery_cmd(update, context)
     elif target == "single_sms":
         await single_sms_cmd(update, context)
     elif target == "bulk_sms":
@@ -289,20 +304,26 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         from peradox.handlers.settings import language_menu
 
         await language_menu(update, context)
+    elif target == "lang_ui":
+        await toggle_language(update, context)
     elif target == "switch":
         from peradox.handlers.settings import switch_mode
 
         await switch_mode(update, context)
+    elif target == "provider":
+        await provider_channel_menu(update, context)
+    elif target == "timezone":
+        await timezone_menu(update, context)
     elif target in {"account", "stats"}:
         await account_cmd(update, context)
     elif target == "history":
         await history_cmd(update, context)
+    elif target == "files":
+        await files_cmd(update, context)
     elif target == "help":
         from peradox.handlers.common import help_cmd
 
         await help_cmd(update, context)
-
-
 # ------------------------------------------------------------------
 # Stateful Text & Document Processors
 # ------------------------------------------------------------------
@@ -377,7 +398,7 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         BTN_LANGUAGE: toggle_language,
         BTN_HELP: help_cmd,
         BTN_BACK: back_or_cancel_cmd,
-        BTN_MAIN_MENU: start_cmd,
+        BTN_MAIN_MENU: menu_cmd,
         BTN_PROXY: proxy_cmd,
         BTN_SWITCH_MODE: switch_mode,
         BTN_RECOVERY: recovery_cmd,
