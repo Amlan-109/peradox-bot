@@ -347,13 +347,16 @@ class PeradoxRepository:
         provider_message_id: str | None = None,
         error_message: str | None = None,
         batch_id: str | None = None,
+        locale: str | None = None,
+        transport: str | None = None,
     ) -> int:
         row_id = await self.conn.insert_returning_id(
             """
             INSERT INTO message_logs (
                 user_id, recipient, channel, provider, mode, body_preview,
-                status, provider_message_id, error_message, batch_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, provider_message_id, error_message, batch_id,
+                locale, transport, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id,
@@ -366,6 +369,8 @@ class PeradoxRepository:
                 provider_message_id,
                 error_message,
                 batch_id,
+                locale,
+                transport,
                 utcnow_iso(),
             ),
         )

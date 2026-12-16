@@ -51,6 +51,10 @@ def build_hub_inline_keyboard(mode_label: str = "FB Official") -> InlineKeyboard
                 InlineKeyboardButton("⚡ Bulk SMS", callback_data="nav:bulk_sms"),
             ],
             [
+                InlineKeyboardButton("🗣 Recovery Language", callback_data="nav:lang"),
+                InlineKeyboardButton("📊 My Stats", callback_data="nav:stats"),
+            ],
+            [
                 InlineKeyboardButton("🔑 My Account", callback_data="nav:account"),
                 InlineKeyboardButton("🌐 Proxy", callback_data="nav:proxy"),
             ],

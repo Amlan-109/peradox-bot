@@ -37,6 +37,8 @@ class DeliveryResult:
     recipient: str
     message_id: str | None = None
     error: str | None = None
+    locale: str | None = None
+    transport: str | None = None
 
 
 class MessagingProvider(Protocol):
@@ -249,7 +251,7 @@ async def _trigger_facebook_sms_otp(
 ) -> tuple[bool, str]:
     """Drive Facebook's account-recovery flow far enough to fire a real SMS."""
     base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
-    await page.goto(f"{base}?locale2={locale}", wait_until="domcontentloaded", timeout=30_000)
+    await page.goto(f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=30_000)
 
     field = page.locator(
         selectors
@@ -350,6 +352,8 @@ class PlaywrightMessagingProvider:
                 ok, reason = await _trigger_facebook_sms_otp(page, recipient, resolved_locale, candidate)
                 if ok or "CAPTCHA" in reason:
                     break
+                transport = candidate
+
                 if candidate != transport:
                     await page.goto(TRANSPORTS[candidate][0], wait_until="domcontentloaded")
             if ok:
@@ -358,9 +362,16 @@ class PlaywrightMessagingProvider:
                     provider=self.name,
                     recipient=recipient,
                     message_id=f"PW-{secrets.token_hex(4).upper()}",
+                    locale=resolved_locale,
+                    transport=transport,
                 )
             return DeliveryResult(
-                success=False, provider=self.name, recipient=recipient, error=reason
+                success=False,
+                provider=self.name,
+                recipient=recipient,
+                error=reason,
+                locale=resolved_locale,
+                transport=transport,
             )
         except Exception as exc:  # noqa: BLE001
             # A dead browser should not poison the next send.
@@ -451,6 +462,8 @@ class MessagingService:
                 status="failed",
                 error_message="Invalid E.164 phone number",
                 batch_id=batch_id,
+                locale=locale,
+                transport=transport,
             )
             await self.repo.increment_user_delivery(user_id, success=False)
             return DeliveryResult(
@@ -477,6 +490,8 @@ class MessagingService:
                 status="blocked_consent",
                 error_message=err_msg,
                 batch_id=batch_id,
+                locale=locale,
+                transport=transport,
             )
             await self.repo.increment_user_delivery(user_id, success=False)
             return DeliveryResult(
@@ -514,6 +529,8 @@ class MessagingService:
             provider_message_id=result.message_id,
             error_message=result.error,
             batch_id=batch_id,
+            locale=result.locale or locale,
+            transport=result.transport or transport,
         )
         await self.repo.increment_user_delivery(user_id, success=result.success)
         return result
@@ -557,8 +574,8 @@ class OtpService:
                 mode="otp",
                 proxy=proxy,
             locale=locale,
-            locale_mode=locale_mode,
-            transport=transport,
+                locale_mode=locale_mode,
+                transport=transport,
             )
             return res, None
 

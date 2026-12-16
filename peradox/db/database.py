@@ -72,7 +72,8 @@ CREATE TABLE IF NOT EXISTS message_logs (
     status TEXT NOT NULL,
     provider_message_id TEXT,
     error_message TEXT,
-    batch_id TEXT,
+    locale TEXT,
+    transport TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
@@ -183,7 +184,8 @@ POSTGRES_SCHEMA_STATEMENTS = [
         status TEXT NOT NULL,
         provider_message_id TEXT,
         error_message TEXT,
-        batch_id TEXT,
+        locale TEXT,
+        transport TEXT,
         created_at TEXT NOT NULL
     )
     """,
@@ -234,18 +236,22 @@ SETTING_COLUMNS = [
     ("recovery_locale", "TEXT"),
     ("active_mode", "TEXT NOT NULL DEFAULT 'fb_official'"),
 ]
-
+LOG_COLUMNS = [
+    ("locale", "TEXT"),
+    ("transport", "TEXT"),
+]
 
 async def _migrate(raw: Any, backend: str) -> None:
-    """Add settings columns to pre-existing databases (idempotent)."""
-    for name, ddl in SETTING_COLUMNS:
-        if backend == "postgres":
-            await raw.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {name} {ddl}")
-        else:
-            try:
-                await raw.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
-            except Exception:  # noqa: BLE001 - column already present
-                pass
+    """Add settings and log-evidence columns to pre-existing databases (idempotent)."""
+    for table, columns in (("users", SETTING_COLUMNS), ("message_logs", LOG_COLUMNS)):
+        for name, ddl in columns:
+            if backend == "postgres":
+                await raw.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {ddl}")
+            else:
+                try:
+                    await raw.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+                except Exception:  # noqa: BLE001 - column already present
+                    pass
     await raw.commit()
 
 

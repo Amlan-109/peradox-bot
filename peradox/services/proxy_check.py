@@ -1,7 +1,12 @@
 """Strict proxy parsing and live egress probe."""
 from __future__ import annotations
+import logging
 import re
+from urllib.parse import quote
+
 import httpx
+
+logger = logging.getLogger(__name__)
 
 _PROXY_RE = re.compile(
     r"^(?P<host>[A-Za-z0-9.\-]+):(?P<port>\d{1,5})(?::(?P<user>[^:\s]+):(?P<pw>[^:\s]+))?$"
@@ -27,13 +32,33 @@ def parse_proxy(raw: str | None) -> dict | None:
     return cfg
 
 
+def proxy_url(cfg: dict | None) -> str | None:
+    """Build the URL httpx needs: http://user:pass@host:port (credentials quoted)."""
+    if not cfg:
+        return None
+    user = cfg.get("username")
+    if user:
+        cred = f"{quote(user, safe='')}:{quote(cfg.get('password') or '', safe='')}@"
+    else:
+        cred = ""
+    return cfg["server"].replace("http://", f"http://{cred}", 1)
+
+
 async def probe_egress_ip(raw: str) -> str | None:
+    """Return the egress IP observed through this proxy, or None on any failure."""
     try:
-        async with httpx.AsyncClient(proxy=f"http://{raw}", timeout=15.0) as c:
+        cfg = parse_proxy(raw)
+    except ProxyFormatError:
+        return None
+    if cfg is None:
+        return None
+    try:
+        async with httpx.AsyncClient(proxy=proxy_url(cfg), timeout=20.0) as c:
             r = await c.get("https://api.ipify.org?format=json")
             r.raise_for_status()
             return r.json()["ip"]
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("proxy probe failed for %s: %s", raw, exc)
         return None
 
 
@@ -42,5 +67,5 @@ async def direct_egress_ip() -> str | None:
         async with httpx.AsyncClient(timeout=10.0) as c:
             r = await c.get("https://api.ipify.org?format=json")
             return r.json()["ip"]
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None

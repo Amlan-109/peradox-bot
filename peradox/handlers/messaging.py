@@ -24,6 +24,7 @@ from peradox.keyboards import (
     build_otp_keyboard,
     build_proxy_keyboard,
 )
+from peradox.locales import LOCALE_CODES
 from peradox.services.messaging import ProxyFormatError, normalize_e164, parse_proxy_url
 from peradox.services.proxy_check import direct_egress_ip, probe_egress_ip
 from peradox.transports import DEFAULT_TRANSPORT
@@ -47,6 +48,11 @@ def mode_label(mode: str | None) -> str:
     return _MODE_LABELS.get((mode or "").strip(), "FB Official")
 
 
+_TRANSPORT_LABELS = {"lite": "FB Lite", "mbasic": "FB Basic", "official": "FB Official"}
+
+def transport_label(transport: str | None) -> str:
+    """Human label for a transport key."""
+    return _TRANSPORT_LABELS.get((transport or "").strip(), "FB Official")
 async def _delivery_context(svc, user_id: int) -> dict:
     """Resolve proxy, recovery locale mode, and transport for one dispatch."""
     stored = await svc.repo.get_settings(user_id)
@@ -428,6 +434,7 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if "direct_ip" not in context.bot_data:
             context.bot_data["direct_ip"] = await direct_egress_ip()
         if egress_ip == context.bot_data["direct_ip"]:
+            clear_pending_state(context)
             await reply_target(
                 update,
                 f"⚠️ Proxy connected, but the egress IP <code>{escape(egress_ip)}</code> "
@@ -528,7 +535,7 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     f"✅ <b>Message Dispatched</b>\n"
                     f"• To: <code>{escape(res.recipient)}</code>\n"
                     f"• Provider: <code>{escape(res.provider)}</code>\n"
-                    f"• Route: <code>{escape(route['transport'])}</code>\n"
+                    f"• Route: <code>{escape(transport_label(route['transport']))}</code>\n"
                     f"• Message ID: <code>{escape(res.message_id or 'N/A')}</code>"
                 ),
                 reply_markup=build_main_reply_keyboard(),
@@ -569,7 +576,7 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     f"📤 <b>OTP Sent</b>\n"
                     f"• To: <code>{escape(res.recipient)}</code>\n"
                     f"• Provider: <code>{escape(res.provider)}</code>\n"
-                    f"• Route: <code>{escape(route['transport'])}</code>{extra}"
+                    f"• Route: <code>{escape(transport_label(route['transport']))}</code>{extra}"
                 ),
                 reply_markup=build_otp_keyboard(),
             )

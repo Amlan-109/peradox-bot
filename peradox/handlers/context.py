@@ -131,7 +131,7 @@ async def send_main_hub(
     svc = get_services(context)
     lang = user["language"]
     stored = await svc.repo.get_settings(user["user_id"])
-    mode_label = mode_label(stored.get("active_mode"))
+    label = _mode_label(stored.get("active_mode"))
     await reply_target(
         update,
         t(lang, "main_menu"),
@@ -140,5 +140,5 @@ async def send_main_hub(
     await reply_target(
         update,
         t(lang, "welcome_hub", bot_name=svc.settings.bot_name),
-        reply_markup=build_hub_inline_keyboard(mode_label),
+        reply_markup=build_hub_inline_keyboard(label),
     )

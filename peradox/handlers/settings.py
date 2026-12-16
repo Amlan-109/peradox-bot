@@ -16,7 +16,7 @@ from peradox.keyboards import (
     build_proxy_keyboard,
 )
 from peradox.locales import LOCALE_CODES
-from peradox.services.messaging import ProxyFormatError, parse_proxy_url
+from peradox.services.proxy_check import ProxyFormatError, parse_proxy, proxy_url
 
 
 async def proxy_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -79,19 +79,16 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await reply_target(update, "❌ No proxy saved. Use Set / Change Proxy first.")
             return
         try:
-            cfg = parse_proxy_url(candidate) if candidate else None
+            cfg = parse_proxy(candidate) if candidate else None
         except ProxyFormatError as exc:
             await reply_target(update, f"❌ Saved proxy is malformed: {escape(str(exc))}")
             return
         if candidate and cfg is None:
             await reply_target(update, "❌ Saved proxy is malformed.")
             return
-        url = None
-        if cfg:
-            cred = f"{cfg['username']}:{cfg['password']}@" if cfg.get("username") else ""
-            url = cfg["server"].replace("http://", f"http://{cred}")
+        url = proxy_url(cfg)
         try:
-            async with httpx.AsyncClient(proxy=url, timeout=10.0) as client:
+            async with httpx.AsyncClient(proxy=url, timeout=20.0) as client:
                 resp = await client.get("https://api.ipify.org")
             ok, detail = resp.status_code == 200, resp.text.strip()[:45]
         except Exception as exc:  # noqa: BLE001
