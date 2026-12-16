@@ -72,14 +72,14 @@ async def reply_target(update: Update, text: str, **kwargs: Any):
 _GATE_TTL = 300.0
 
 
-async def _gate_cached(context: ContextTypes.DEFAULT_TYPE, user_id: int, settings) -> bool:
+async def _gate_cached(context: ContextTypes.DEFAULT_TYPE, user_id: int, settings, username: str | None = None) -> bool:
     """Cache channel membership for 5 minutes; Telegram is the bottleneck."""
     cache: dict[int, tuple[bool, float]] = context.bot_data.setdefault("gate_cache", {})
     hit = cache.get(user_id)
     now = time.monotonic()
     if hit is not None and now - hit[1] < _GATE_TTL:
         return hit[0]
-    ok = await is_channel_member(context.bot, user_id, settings)
+    ok = await is_channel_member(context.bot, user_id, settings, username)
     cache[user_id] = (ok, now)
     return ok
 async def check_channel_gate(
@@ -94,7 +94,7 @@ async def check_channel_gate(
         )
         return False
 
-    ok = await _gate_cached(context, user["user_id"], svc.settings)
+    ok = await _gate_cached(context, user["user_id"], svc.settings, user.get("username"))
     if ok:
         return True
 

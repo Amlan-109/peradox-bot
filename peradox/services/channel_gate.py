@@ -19,11 +19,11 @@ ALLOWED_STATUSES = {
 }
 
 
-async def is_channel_member(bot: Bot, user_id: int, settings: Settings) -> bool:
+async def is_channel_member(bot: Bot, user_id: int, settings: Settings, username: str) -> bool:
     """Check if user belongs to REQUIRED_CHANNEL_ID (returns True when disabled)."""
     if not settings.required_channel_id:
         return True
-    if settings.is_admin(user_id, None):
+    if settings.is_admin(user_id, username):
         return True
 
     chat_ref: int | str = settings.required_channel_id

@@ -152,6 +152,7 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CallbackQueryHandler(settings_handlers.proxy_callback, pattern=r"^proxy:"))
     app.add_handler(CallbackQueryHandler(settings_handlers.language_callback, pattern=r"^lang:"))
     app.add_handler(CallbackQueryHandler(bulk.bulk_callback, pattern=r"^bulk:"))
+    app.add_handler(CallbackQueryHandler(common.help_callback, pattern=r"^help:"))
 
     # Document & text message handlers
     app.add_handler(MessageHandler(filters.Document.ALL, messaging.handle_bulk_document))

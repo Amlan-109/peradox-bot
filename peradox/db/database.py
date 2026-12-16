@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS message_logs (
     error_message TEXT,
     locale TEXT,
     transport TEXT,
+    batch_id TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
@@ -186,6 +187,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
         error_message TEXT,
         locale TEXT,
         transport TEXT,
+        batch_id TEXT,
         created_at TEXT NOT NULL
     )
     """,
@@ -239,6 +241,7 @@ SETTING_COLUMNS = [
 LOG_COLUMNS = [
     ("locale", "TEXT"),
     ("transport", "TEXT"),
+    ("batch_id", "TEXT"),
 ]
 
 async def _migrate(raw: Any, backend: str) -> None:

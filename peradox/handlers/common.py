@@ -137,7 +137,7 @@ async def gate_verify_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if user is None:
         return
     svc = get_services(context)
-    if await is_channel_member(context.bot, user["user_id"], svc.settings):
+    if await is_channel_member(context.bot, user["user_id"], svc.settings, user.get("username")):
         await query.edit_message_text(
             t(user["language"], "channel_verified", bot_name=svc.settings.bot_name),
             parse_mode=ParseMode.HTML,
