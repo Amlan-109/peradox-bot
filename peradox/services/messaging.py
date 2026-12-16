@@ -250,23 +250,35 @@ class _BrowserManager:
             self._pw = None
 
 
+async def _settle(page, timeout_ms: int = 3_000) -> None:
+    """Wait for navigation to finish, never longer than the budget."""
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _trigger_facebook_sms_otp(
     page, recipient: str, locale: str = "en_US", transport: str = "mbasic"
 ) -> tuple[bool, str]:
     """Drive Facebook's account-recovery flow far enough to fire a real SMS."""
     base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
-    await page.goto(f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=20_000)
+    try:
+        await page.goto(
+            f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=6_000
+        )
+    except Exception:  # noqa: BLE001
+        return False, "timeout: recovery page did not load"
 
     field = page.locator(selectors).first
-    await field.wait_for(state="visible", timeout=15_000)
+    try:
+        await field.wait_for(state="visible", timeout=4_000)
+    except Exception:  # noqa: BLE001
+        return False, "selector not found on recovery page"
     await field.fill(recipient)
     await page.locator("input[type='submit']").first.click()
-
-    try:
-        await page.wait_for_load_state("domcontentloaded", timeout=8_000)
-    except Exception:  # noqa: BLE001
-        pass
-    await page.wait_for_timeout(500)
+    await _settle(page)
+    await page.wait_for_timeout(150)
 
     html = (await page.content()).lower()
 
@@ -281,11 +293,8 @@ async def _trigger_facebook_sms_otp(
         if await chooser.count() > 0:
             await chooser.first.click()
             await page.locator("input[type='submit']").first.click()
-            try:
-                await page.wait_for_load_state("domcontentloaded", timeout=8_000)
-            except Exception:  # noqa: BLE001
-                pass
-            await page.wait_for_timeout(500)
+            await _settle(page)
+            await page.wait_for_timeout(150)
     except Exception:  # noqa: BLE001
         pass
 
@@ -308,6 +317,13 @@ class PlaywrightMessagingProvider:
         self._ctx = None
         self._ctx_key: tuple | None = None
         self._ctx_lock = asyncio.Lock()
+
+    async def warm(self) -> None:
+        """Launch Chromium ahead of the first send so the user doesn't pay for it."""
+        try:
+            await self._browsers.get()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("browser prewarm failed: %s", exc)
 
     async def shutdown(self) -> None:
         if self._ctx is not None:
@@ -379,14 +395,20 @@ class PlaywrightMessagingProvider:
             )
             page = await context.new_page()
 
+            # One attempt, plus a cheap retry on FB Basic when the chosen page
+            # loaded but the field wasn't there. A hard timeout breaks out.
+            candidates = [transport]
+            if transport != "mbasic":
+                candidates.append("mbasic")
+
             ok = False
             reason = "No transport attempted"
-            for candidate in (transport, *(t for t in TRANSPORT_ORDER if t != transport)):
+            for candidate in candidates:
                 ok, reason = await _trigger_facebook_sms_otp(
                     page, recipient, resolved_locale, candidate
                 )
-                if ok or "CAPTCHA" in reason:
-                    transport = candidate
+                transport = candidate
+                if ok or not reason.startswith("selector not found"):
                     break
 
             if ok:

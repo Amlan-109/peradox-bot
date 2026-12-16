@@ -17,9 +17,9 @@ services:
       - key: ADMIN_CONTACT
         value: "@amlan110"
       - key: ADMIN_USERNAMES
-        value: "amlan110"
+        value: "amlan110,soaibislam07"
       - key: ADMIN_IDS
-        value: "6312227787"
+        value: "6312227787,7911544694"
       - key: FREE_TRIAL_LIMIT
         value: "5"
       - key: WEEKLY_PLAN_PRICE_LABEL

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from html import escape
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -28,7 +29,12 @@ from peradox.keyboards import (
     build_recovery_keyboard,
 )
 from peradox.locales import LOCALE_CODES
-from peradox.services.messaging import ProxyFormatError, normalize_e164, parse_proxy_url
+from peradox.services.messaging import (
+    DeliveryResult,
+    ProxyFormatError,
+    normalize_e164,
+    parse_proxy_url,
+)
 from peradox.services.proxy_check import direct_egress_ip, probe_egress_ip
 from peradox.transports import DEFAULT_TRANSPORT
 
@@ -53,9 +59,12 @@ def mode_label(mode: str | None) -> str:
 
 _TRANSPORT_LABELS = {"lite": "FB Lite", "mbasic": "FB Basic", "official": "FB Official"}
 
+
 def transport_label(transport: str | None) -> str:
     """Human label for a transport key."""
     return _TRANSPORT_LABELS.get((transport or "").strip(), "FB Official")
+
+
 async def _delivery_context(svc, user_id: int) -> dict:
     """Resolve proxy, recovery locale mode, and transport for one dispatch."""
     stored = await svc.repo.get_settings(user_id)
@@ -65,6 +74,78 @@ async def _delivery_context(svc, user_id: int) -> dict:
         "locale_mode": stored.get("recovery_mode", "normal"),
         "transport": resolve_transport(stored.get("active_mode")),
     }
+
+
+async def _finish_single(update, context, user, recipient, body, decision, ack) -> None:
+    """Complete a single send off the reply path, then rewrite the ack."""
+    svc = get_services(context)
+    route = await _delivery_context(svc, user["user_id"])
+    try:
+        res = await asyncio.wait_for(
+            svc.messaging.send_authorized_message(
+                user_id=user["user_id"],
+                raw_recipient=recipient,
+                body=body,
+                channel=user["preferred_channel"],
+                mode="single",
+                **route,
+            ),
+            timeout=svc.settings.playwright_timeout,
+        )
+    except asyncio.TimeoutError:
+        res = DeliveryResult(False, "playwright", recipient, error="timeout")
+
+    if res.success:
+        await svc.subscriptions.consume(user["user_id"], decision)
+        text = (
+            f"✅ <b>Message Dispatched</b>\n"
+            f"• To: <code>{escape(res.recipient)}</code>\n"
+            f"• Provider: <code>{escape(res.provider)}</code>\n"
+            f"• Route: <code>{escape(transport_label(res.transport or route['transport']))}</code>\n"
+            f"• Message ID: <code>{escape(res.message_id or 'N/A')}</code>"
+        )
+    else:
+        text = f"❌ <b>Delivery Blocked/Failed</b>\n• Reason: {escape(res.error or 'Unknown error')}"
+
+    try:
+        await ack.edit_text(text, parse_mode="HTML", reply_markup=build_main_reply_keyboard())
+    except Exception:  # noqa: BLE001
+        await reply_target(update, text, reply_markup=build_main_reply_keyboard())
+
+
+async def _finish_otp(update, context, user, raw, decision, ack) -> None:
+    """Complete the OTP send off the reply path, then rewrite the ack with the result."""
+    svc = get_services(context)
+    route = await _delivery_context(svc, user["user_id"])
+    try:
+        res, demo_code = await asyncio.wait_for(
+            svc.otp.issue_otp(
+                user_id=user["user_id"],
+                raw_recipient=raw,
+                channel=user["preferred_channel"],
+                **route,
+            ),
+            timeout=svc.settings.playwright_timeout,
+        )
+    except asyncio.TimeoutError:
+        res, demo_code = DeliveryResult(False, "playwright", raw, error="timeout"), None
+
+    if res.success:
+        await svc.subscriptions.consume(user["user_id"], decision)
+        extra = f"\n• Sandbox OTP Code: <code>{demo_code}</code>" if demo_code else ""
+        text = (
+            f"📤 <b>OTP Sent</b>\n"
+            f"• To: <code>{escape(res.recipient)}</code>\n"
+            f"• Provider: <code>{escape(res.provider)}</code>\n"
+            f"• Route: <code>{escape(transport_label(res.transport or route['transport']))}</code>{extra}"
+        )
+    else:
+        text = f"❌ <b>OTP Failed</b>\n• Reason: {escape(res.error or 'Unknown error')}"
+
+    try:
+        await ack.edit_text(text, parse_mode="HTML", reply_markup=build_otp_keyboard())
+    except Exception:  # noqa: BLE001
+        await reply_target(update, text, reply_markup=build_otp_keyboard())
 
 
 # ------------------------------------------------------------------
@@ -324,6 +405,8 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         from peradox.handlers.common import help_cmd
 
         await help_cmd(update, context)
+
+
 # ------------------------------------------------------------------
 # Stateful Text & Document Processors
 # ------------------------------------------------------------------
@@ -538,35 +621,13 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if decision is None:
             clear_pending_state(context)
             return
-        route = await _delivery_context(svc, user["user_id"])
-        res = await svc.messaging.send_authorized_message(
-            user_id=user["user_id"],
-            raw_recipient=recipient,
-            body=text[:480],
-            channel=user["preferred_channel"],
-            mode="single",
-            **route,
-        )
         clear_pending_state(context)
-        if res.success:
-            await svc.subscriptions.consume(user["user_id"], decision)
-            await reply_target(
-                update,
-                (
-                    f"✅ <b>Message Dispatched</b>\n"
-                    f"• To: <code>{escape(res.recipient)}</code>\n"
-                    f"• Provider: <code>{escape(res.provider)}</code>\n"
-                    f"• Route: <code>{escape(transport_label(route['transport']))}</code>\n"
-                    f"• Message ID: <code>{escape(res.message_id or 'N/A')}</code>"
-                ),
-                reply_markup=build_main_reply_keyboard(),
-            )
-        else:
-            await reply_target(
-                update,
-                f"❌ <b>Delivery Blocked/Failed</b>\n• Reason: {escape(res.error or 'Unknown error')}",
-                reply_markup=build_main_reply_keyboard(),
-            )
+        ack = await reply_target(
+            update, "⏳ <b>Sending SMS…</b>\nContacting Facebook, usually 5–15s."
+        )
+        context.application.create_task(
+            _finish_single(update, context, user, recipient, text[:480], decision, ack)
+        )
         return
 
     if state == "bulk_recipients":
@@ -580,33 +641,13 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if decision is None:
             clear_pending_state(context)
             return
-        route = await _delivery_context(svc, user["user_id"])
-        res, demo_code = await svc.otp.issue_otp(
-            user_id=user["user_id"],
-            raw_recipient=text,
-            channel=user["preferred_channel"],
-            **route,
-        )
         clear_pending_state(context)
-        if res.success:
-            await svc.subscriptions.consume(user["user_id"], decision)
-            extra = f"\n• Sandbox OTP Code: <code>{demo_code}</code>" if demo_code else ""
-            await reply_target(
-                update,
-                (
-                    f"📤 <b>OTP Sent</b>\n"
-                    f"• To: <code>{escape(res.recipient)}</code>\n"
-                    f"• Provider: <code>{escape(res.provider)}</code>\n"
-                    f"• Route: <code>{escape(transport_label(route['transport']))}</code>{extra}"
-                ),
-                reply_markup=build_otp_keyboard(),
-            )
-        else:
-            await reply_target(
-                update,
-                f"❌ <b>OTP Failed</b>\n• Reason: {escape(res.error or 'Unknown error')}",
-                reply_markup=build_otp_keyboard(),
-            )
+        ack = await reply_target(
+            update, "⏳ <b>Sending OTP…</b>\nContacting Facebook, usually 5–15s."
+        )
+        context.application.create_task(
+            _finish_otp(update, context, user, text, decision, ack)
+        )
         return
 
     if state == "otp_verify_input":

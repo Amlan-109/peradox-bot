@@ -76,6 +76,10 @@ async def post_init(application: Application) -> None:
         settings.admin_contact,
     )
 
+    warm = getattr(application.bot_data["services"].messaging.provider, "warm", None)
+    if warm is not None:
+        application.create_task(warm())
+
 
 async def post_shutdown(application: Application) -> None:
     """Close the browser and SQLite on shutdown."""
@@ -87,6 +91,8 @@ async def post_shutdown(application: Application) -> None:
     db = application.bot_data.get("db")
     if isinstance(db, Database):
         await db.close()
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log unhandled handler exceptions and tell the user instead of going silent."""
     logger.exception("Unhandled exception", exc_info=context.error)
@@ -97,6 +103,8 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         except Exception:  # noqa: BLE001
             pass
+
+
 def build_application(settings: Settings) -> Application:
     """Wire all commands, callbacks, and message handlers."""
     if not settings.bot_token or "replace-with-your" in settings.bot_token:
