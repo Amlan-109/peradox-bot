@@ -69,7 +69,7 @@ class Settings:
     default_transport: str = "mbasic"
     bulk_max_rows: int = 2000
     bulk_max_bytes: int = 262144
-    bulk_concurrency: int = 2
+    bulk_concurrency: int = 12
     playwright_timeout: float = 25.0
 
     @classmethod
@@ -117,7 +117,7 @@ class Settings:
             custom_sms_webhook_url=os.getenv("CUSTOM_SMS_WEBHOOK_URL", "").strip(),
             custom_sms_webhook_token=os.getenv("CUSTOM_SMS_WEBHOOK_TOKEN", "").strip(),
             require_opt_in=_parse_bool(os.getenv("REQUIRE_OPT_IN"), default=True),
-            rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))),
+            rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "600"))),
             playwright_proxy=os.getenv("PLAYWRIGHT_PROXY", "").strip(),
             playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "25"))),
             default_locale=os.getenv("DEFAULT_LOCALE", "en_US").strip() or "en_US",
@@ -125,8 +125,7 @@ class Settings:
             default_transport=os.getenv("DEFAULT_TRANSPORT", "mbasic").strip(),
             bulk_max_rows=max(1, int(os.getenv("BULK_MAX_ROWS", "2000"))),
             bulk_max_bytes=max(1024, int(os.getenv("BULK_MAX_BYTES", "262144"))),
-            bulk_concurrency=max(1, int(os.getenv("BULK_CONCURRENCY", "2"))),
-
+            bulk_concurrency=max(1, min(24, int(os.getenv("BULK_CONCURRENCY", "12")))),
         )
 
     def ensure_directories(self) -> None:

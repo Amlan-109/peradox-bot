@@ -95,16 +95,24 @@ class SubscriptionService:
             return None
         return key
 
-    async def check_quota(self, user: dict[str, Any]) -> QuotaDecision:
-        """Determine whether the user has remaining quota (API key -> bonus -> free trial)."""
+    async def check_quota(
+        self, user: dict[str, Any], skip_rate: bool = False
+    ) -> QuotaDecision:
+        """Determine whether the user has remaining quota (API key -> bonus -> free trial).
+
+        `skip_rate` bypasses the per-minute gate; pooled bulk runs read the budget
+        once up front and then spend it locally instead of re-counting every number.
+        """
         if user.get("is_banned"):
             return QuotaDecision(allowed=False, source="blocked", remaining=0, reason="banned")
 
-        # Per-minute abuse/rate limit
-        one_min_ago = (utcnow() - timedelta(minutes=1)).isoformat()
-        recent = await self.repo.count_recent_requests(user["user_id"], one_min_ago)
-        if recent >= self.settings.rate_limit_per_minute:
-            return QuotaDecision(allowed=False, source="blocked", remaining=0, reason="rate_limited")
+        if not skip_rate:
+            one_min_ago = (utcnow() - timedelta(minutes=1)).isoformat()
+            recent = await self.repo.count_recent_requests(user["user_id"], one_min_ago)
+            if recent >= self.settings.rate_limit_per_minute:
+                return QuotaDecision(
+                    allowed=False, source="blocked", remaining=0, reason="rate_limited"
+                )
 
         active_key = await self.get_active_subscription(user)
         if active_key is not None:

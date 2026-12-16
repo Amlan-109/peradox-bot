@@ -1,4 +1,4 @@
-"""Bulk recovery run: progress, per-number timeout, three buckets, failed file."""
+"""Bulk recovery run: worker pool, progress, per-number timeout, failed file."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ async def start_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def run_bulk(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict, raw: str
 ) -> None:
-    """Execute the batch with progress reporting and a failure file."""
+    """Execute the batch with a worker pool, a pinned transport, and throttled progress."""
     svc = get_services(context)
     tokens = [t.strip() for t in raw.replace(",", "\n").splitlines() if t.strip()]
     unique = list(dict.fromkeys(tokens))
@@ -69,8 +69,10 @@ async def run_bulk(
     if not numbers:
         await reply_target(update, "❌ No valid E.164 numbers found.")
         return
-    if len(numbers) > 500:
-        await reply_target(update, f"❌ {len(numbers)} numbers — max 500 per batch.")
+    if len(numbers) > svc.settings.bulk_max_rows:
+        await reply_target(
+            update, f"❌ {len(numbers)} numbers — max {svc.settings.bulk_max_rows} per batch."
+        )
         return
 
     settings = await svc.repo.get_settings(user["user_id"])
@@ -79,11 +81,22 @@ async def run_bulk(
     lang_mode = settings.get("recovery_mode", "normal")
     fixed = settings.get("recovery_locale")
     timeout = svc.settings.playwright_timeout
+    workers = max(1, min(svc.settings.bulk_concurrency, len(numbers)))
     batch_id = f"BATCH-{secrets.token_hex(4).upper()}"
     mode_label = {"fb_lite": "FB Lite", "fb_basic": "FB Basic"}.get(mode, "FB Official")
 
+    decision = await svc.subscriptions.check_quota(user, skip_rate=True)
+    if not decision.allowed:
+        await reply_target(update, "⚠️ No quota left for a batch.")
+        return
+    budget = decision.remaining
+
     context.user_data["bulk_cancel"] = False
     context.user_data["bulk_failures"] = []
+
+    warm = getattr(svc.messaging.provider, "warm", None)
+    if warm is not None:
+        await warm()
 
     progress = await _send(
         update,
@@ -92,81 +105,98 @@ async def run_bulk(
     )
     chat_id, msg_id = progress.chat_id, progress.message_id
     started = time.perf_counter()
-    sent = failed = blocked = 0
-    processed = 0
+    sent = failed = blocked = processed = 0
     rows: list[str] = []
-    cancelled = False
+    stopped = False
+    last_edit = 0.0
+    pinned: list[str | None] = [None]
+    lock = asyncio.Lock()
+    queue: asyncio.Queue[str] = asyncio.Queue()
+    for num in numbers:
+        queue.put_nowait(num)
 
-    for idx, num in enumerate(numbers, 1):
-        if context.user_data.get("bulk_cancel"):
-            cancelled = True
-            break
-        fresh = await svc.repo.get_user(user["user_id"])
-        if fresh is None:
-            break
+    async def worker() -> None:
+        nonlocal sent, failed, blocked, processed, stopped, budget, last_edit
+        while True:
+            if stopped or context.user_data.get("bulk_cancel"):
+                stopped = True
+                return
+            if budget is not None and budget <= 0:
+                stopped = True
+                return
+            try:
+                num = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
 
-        decision = await svc.subscriptions.check_quota(fresh)
-        for _ in range(40):
-            if decision.allowed or decision.reason != "rate_limited":
-                break
-            await asyncio.sleep(3)
-            decision = await svc.subscriptions.check_quota(fresh)
-        if not decision.allowed:
-            rows.append("⚠️ quota reached")
-            break
+            pin = pinned[0]
+            t0 = time.perf_counter()
+            try:
+                res = await asyncio.wait_for(
+                    svc.messaging.send_authorized_message(
+                        user_id=user["user_id"],
+                        raw_recipient=num,
+                        body="RECOVERY",
+                        channel=user["preferred_channel"],
+                        mode="bulk",
+                        batch_id=batch_id,
+                        proxy=proxy,
+                        locale=fixed,
+                        locale_mode=lang_mode,
+                        transport=pin or resolve_transport(mode),
+                        fallback=pin is None,
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                res = DeliveryResult(False, "playwright", num, error="timeout")
+            elapsed = time.perf_counter() - t0
 
-        t0 = time.perf_counter()
-        try:
-            res = await asyncio.wait_for(
-                svc.messaging.send_authorized_message(
-                    user_id=user["user_id"],
-                    raw_recipient=num,
-                    body="RECOVERY",
-                    channel=user["preferred_channel"],
-                    mode="bulk",
-                    batch_id=batch_id,
-                    proxy=proxy,
-                    locale=fixed,
-                    locale_mode=lang_mode,
-                    transport=resolve_transport(mode),
-                ),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            res = DeliveryResult(False, "playwright", num, error="timeout")
-        elapsed = time.perf_counter() - t0
+            if res.success and pinned[0] is None:
+                pinned[0] = res.transport or resolve_transport(mode)
 
-        if res.success:
-            await svc.subscriptions.consume(user["user_id"], decision)
-            sent += 1
-            rows.append(f"✅ {num} · {elapsed:.1f}s")
-        elif "opt" in (res.error or "").lower():
-            blocked += 1
-            rows.append(f"🚫 {num} · not opted in")
-            context.user_data["bulk_failures"].append((num, res.error or "not opted in"))
-        else:
-            failed += 1
-            rows.append(f"❌ {num} · {elapsed:.1f}s")
-            context.user_data["bulk_failures"].append((num, res.error or "unknown"))
+            now = time.perf_counter()
+            snapshot = ""
+            async with lock:
+                if res.success:
+                    await svc.subscriptions.consume(user["user_id"], decision)
+                    sent += 1
+                    if budget is not None:
+                        budget -= 1
+                    rows.append(f"✅ {num} · {elapsed:.1f}s")
+                elif "opt" in (res.error or "").lower():
+                    blocked += 1
+                    rows.append(f"🚫 {num} · not opted in")
+                    context.user_data["bulk_failures"].append((num, res.error or "not opted in"))
+                else:
+                    failed += 1
+                    rows.append(f"❌ {num} · {elapsed:.1f}s · {(res.error or '')[:36]}")
+                    context.user_data["bulk_failures"].append((num, res.error or "unknown"))
+                processed += 1
 
-        processed += 1
-        pct = int(100 * processed / len(numbers))
-        rate = idx / max(time.perf_counter() - started, 0.01)
-        try:
-            await context.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=msg_id,
-                text=(
-                    f"<b>BULK RECOVERY • {mode_label}</b>\n"
-                    f"{_bar(processed, len(numbers))} {processed}/{len(numbers)} ({pct}%) "
-                    f"· {time.perf_counter() - started:.0f}s · {rate:.1f}/s\n"
-                    f"OTP Sent: {sent} · Failed: {failed} · Blocked: {blocked}\n"
-                    + "\n".join(rows[-8:])
-                ),
-                reply_markup=build_bulk_running_keyboard(),
-            )
-        except Exception:  # noqa: BLE001
-            pass
+                if now - last_edit >= 1.2:
+                    last_edit = now
+                    snapshot = (
+                        f"<b>BULK RECOVERY • {mode_label}</b>\n"
+                        f"{_bar(processed, len(numbers))} {processed}/{len(numbers)} "
+                        f"({int(100 * processed / len(numbers))}%) "
+                        f"· {now - started:.0f}s · {processed / max(now - started, 0.01):.1f}/s\n"
+                        f"OTP Sent: {sent} · Failed: {failed} · Blocked: {blocked}\n"
+                        + "\n".join(rows[-8:])
+                    )
+
+            if snapshot:
+                try:
+                    await context.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=msg_id,
+                        text=snapshot,
+                        reply_markup=build_bulk_running_keyboard(),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+    await asyncio.gather(*(worker() for _ in range(workers)))
 
     failures = context.user_data.get("bulk_failures") or []
     if failures:
@@ -178,8 +208,8 @@ async def run_bulk(
         )
 
     tail = f"\n⚠️ Dropped {dropped} invalid." if dropped else ""
-    if cancelled:
-        tail += "\n🛑 Cancelled early."
+    if stopped:
+        tail += "\n🛑 Stopped early (cancel or quota)."
     await context.bot.edit_message_text(
         chat_id=chat_id,
         message_id=msg_id,
