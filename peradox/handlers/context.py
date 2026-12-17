@@ -155,11 +155,11 @@ async def check_and_prompt_quota(
             t(
                 lang,
                 "trial_exhausted",
-                price=svc.settings.weekly_plan_price_label,
+                price=svc.settings.cheapest_plan.price_label,
                 admin=svc.settings.admin_contact,
                 channel=svc.settings.required_channel_url or svc.settings.admin_contact,
             ),
-            reply_markup=build_paywall_keyboard(svc.settings.weekly_plan_price_label),
+            reply_markup=build_paywall_keyboard(),
         )
     return None
 

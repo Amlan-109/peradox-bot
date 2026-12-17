@@ -19,6 +19,7 @@ from peradox.keyboards import (
     build_account_keyboard,
     build_files_keyboard,
     build_main_reply_keyboard,
+    build_plan_keyboard,
 )
 from peradox.services.exporter import write_contacts_csv, write_logs_csv
 
@@ -170,18 +171,38 @@ async def process_key_redemption(
 
 
 async def start_buy_key_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Prompt user to contact admin and submit a payment TX reference."""
+    """Open the tier picker."""
+    user = await ensure_user(update, context)
+    if user is None:
+        return
+    context.user_data.pop("draft_plan", None)
+    await reply_target(
+        update,
+        t(user["language"], "choose_plan"),
+        reply_markup=build_plan_keyboard(),
+    )
+
+
+async def start_plan_payment(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    plan_code: str,
+) -> None:
+    """Lock in the chosen tier and ask for the transaction reference."""
     user = await ensure_user(update, context)
     if user is None:
         return
     svc = get_services(context)
+    plan = svc.settings.plan(plan_code)
+    context.user_data["draft_plan"] = plan.code
     context.user_data["awaiting"] = "payment_tx"
     await reply_target(
         update,
         t(
             user["language"],
             "ask_payment_tx",
-            price=svc.settings.weekly_plan_price_label,
+            plan=f"{plan.days} days",
+            price=plan.price_label,
             admin=svc.settings.admin_contact,
         ),
     )
@@ -192,19 +213,22 @@ async def handle_payment_tx_input(
 ) -> None:
     """Persist the user's payment reference and notify admins."""
     svc = get_services(context)
+    plan = svc.settings.plan(context.user_data.get("draft_plan"))
     req = await svc.repo.create_payment_request(
         user_id=user["user_id"],
-        plan_name="weekly",
-        amount_label=svc.settings.weekly_plan_price_label,
+        plan_name=plan.code,
+        amount_label=plan.price_label,
         tx_reference=tx_ref,
     )
     clear_pending_state(context)
+    context.user_data.pop("draft_plan", None)
     await reply_target(
         update,
         t(
             user["language"],
             "payment_submitted",
             req_id=req["id"],
+            plan=f"{plan.days} days",
             admin=svc.settings.admin_contact,
         ),
         reply_markup=build_main_reply_keyboard(),
@@ -217,7 +241,7 @@ async def handle_payment_tx_input(
                 text=(
                     f"💳 <b>New Payment Request #{req['id']}</b>\n"
                     f"• User: <code>{user['user_id']}</code> (@{escape(user['username'] or 'none')})\n"
-                    f"• Plan: {escape(req['amount_label'])}\n"
+                    f"• Plan: {plan.days} days — {escape(req['amount_label'])}\n"
                     f"• TX Ref: <code>{escape(req['tx_reference'])}</code>\n\n"
                     f"Approve with: <code>/approve {req['id']}</code> or reject: <code>/reject {req['id']}</code>"
                 ),
@@ -274,14 +298,17 @@ async def files_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def sub_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle `sub:buy` and `sub:setkey` inline callbacks."""
+    """Handle `sub:buy`, `sub:plan:<code>`, and `sub:setkey` inline callbacks."""
     query = update.callback_query
     if query is None or not query.data:
         return
     await query.answer()
-    action = query.data.split(":", 1)[1]
+    parts = query.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
     if action == "buy":
         await start_buy_key_flow(update, context)
+    elif action == "plan" and len(parts) > 2:
+        await start_plan_payment(update, context, parts[2])
     elif action == "setkey":
         user = await ensure_user(update, context)
         if user:

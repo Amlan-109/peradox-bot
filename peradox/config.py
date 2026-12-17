@@ -37,6 +37,34 @@ def _parse_bool(raw: str | None, default: bool = True) -> bool:
 
 
 @dataclass(frozen=True)
+class Plan:
+    """A sellable subscription tier."""
+
+    code: str
+    days: int
+    price_usd: int
+
+    @property
+    def price_label(self) -> str:
+        return f"${self.price_usd} USDT / {self.days} days"
+
+    @property
+    def short_label(self) -> str:
+        return f"${self.price_usd} · {self.days}d"
+
+
+PLANS: tuple[Plan, ...] = (
+    Plan("7d", 7, 6),
+    Plan("15d", 15, 10),
+    Plan("30d", 30, 18),
+)
+
+PLANS_BY_CODE: dict[str, Plan] = {plan.code: plan for plan in PLANS}
+
+DEFAULT_PLAN_CODE = "7d"
+
+
+@dataclass(frozen=True)
 class Settings:
     """Immutable runtime settings for Peradox."""
 
@@ -105,7 +133,7 @@ class Settings:
             required_channel_id=os.getenv("REQUIRED_CHANNEL_ID", "").strip(),
             required_channel_url=os.getenv("REQUIRED_CHANNEL_URL", "").strip(),
             free_trial_limit=max(0, int(os.getenv("FREE_TRIAL_LIMIT", "25"))),
-            weekly_plan_price_label=os.getenv("WEEKLY_PLAN_PRICE_LABEL", "$10 USDT / Weekly").strip(),
+            weekly_plan_price_label=os.getenv("WEEKLY_PLAN_PRICE_LABEL", PLANS[0].price_label).strip(),
             database_url=db_url,
             database_path=db_path,
             reports_dir=reports_dir,
@@ -137,6 +165,14 @@ class Settings:
         """Create parent directories for SQLite database and generated reports."""
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.reports_dir.mkdir(parents=True, exist_ok=True)
+
+    def plan(self, code: str | None) -> Plan:
+        """Resolve a plan code, falling back to the cheapest tier."""
+        return PLANS_BY_CODE.get((code or "").strip().lower(), PLANS_BY_CODE[DEFAULT_PLAN_CODE])
+
+    @property
+    def cheapest_plan(self) -> Plan:
+        return PLANS[0]
 
     def is_admin(self, user_id: int | None, username: str | None) -> bool:
         """Return True if the Telegram user matches configured admin IDs or usernames."""

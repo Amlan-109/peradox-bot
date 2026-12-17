@@ -110,14 +110,19 @@ STRINGS: dict[str, dict[str, str]] = {
             "It will stop when the quota runs out."
         ),
         "quota_preflight_blocked": "⚠️ No quota left for a batch.",
+        "choose_plan": (
+            "⟨ PLAN ⟩ ── SELECT TIER\n"
+            "▚▞▚▞▚▞▚▞▚▞▚▞▚▞▚▞\n\n"
+            "Quota is unlimited on every tier. Pick a duration."
+        ),
         "ask_payment_tx": (
-            "⟨ PAY ⟩ ── <b>{price}</b>\n\n"
+            "⟨ PAY ⟩ ── <b>{plan}</b> · {price}\n\n"
             "1. Contact {admin}.\n"
             "2. Paste the transaction ID here.\n\n"
             "/cancel to abort."
         ),
         "payment_submitted": (
-            "✅ Reference logged as <b>#{req_id}</b>.\n{admin} reviews and issues your key."
+            "✅ Reference logged as <b>#{req_id}</b> for <b>{plan}</b>.\n{admin} reviews and issues your key."
         ),
         "bulk_started": "⟨ BULK ⟩ Paste numbers or upload <code>.txt</code>.",
         "bulk_cancelled": "🛑 Stopping after this number…",
@@ -231,14 +236,19 @@ STRINGS: dict[str, dict[str, str]] = {
             "কোটা শেষ হলে থেমে যাবে।"
         ),
         "quota_preflight_blocked": "⚠️ ব্যাচের জন্য কোটা নেই।",
+        "choose_plan": (
+            "⟨ PLAN ⟩ ── টিয়ার বেছে নিন\n"
+            "▚▞▚▞▚▞▚▞▚▞▚▞▚▞▚▞\n\n"
+            "প্রতিটি টিয়ারে কোটা আনলিমিটেড। একটি মেয়াদ বেছে নিন।"
+        ),
         "ask_payment_tx": (
-            "⟨ PAY ⟩ ── <b>{price}</b>\n\n"
+            "⟨ PAY ⟩ ── <b>{plan}</b> · {price}\n\n"
             "১. {admin}-এর সাথে যোগাযোগ করুন।\n"
             "২. ট্রানজেকশন আইডি এখানে পাঠান।\n\n"
             "/cancel বাতিলের জন্য।"
         ),
         "payment_submitted": (
-            "✅ রেফারেন্স <b>#{req_id}</b> হিসেবে জমা হয়েছে।\n{admin} যাচাই করে কী পাঠাবেন।"
+            "✅ <b>{plan}</b>-এর জন্য রেফারেন্স <b>#{req_id}</b> হিসেবে জমা হয়েছে।\n{admin} যাচাই করে কী পাঠাবেন।"
         ),
         "bulk_started": "⟨ BULK ⟩ নম্বর পেস্ট করুন বা <code>.txt</code> আপলোড করুন।",
         "bulk_cancelled": "🛑 এই নম্বরের পর থামছে…",

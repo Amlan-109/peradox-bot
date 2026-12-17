@@ -207,8 +207,6 @@ async def approve_payment_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     try:
         req_id = int(context.args[0])
-        plan = context.args[1] if len(context.args) >= 2 else "weekly"
-        days = int(context.args[2]) if len(context.args) >= 3 else 7
     except ValueError:
         await reply_target(update, "❌ Invalid arguments.")
         return
@@ -219,14 +217,17 @@ async def approve_payment_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         await reply_target(update, "⚠️ Payment request not found or already resolved.")
         return
 
+    plan = svc.settings.plan(context.args[1] if len(context.args) >= 2 else req["plan_name"])
+    days = int(context.args[2]) if len(context.args) >= 3 else plan.days
     admin_id = update.effective_user.id if update.effective_user else 0
+
     key_row = await svc.subscriptions.create_key(
-        plan_name=plan, duration_days=max(1, days), quota_limit=None, created_by=admin_id
+        plan_name=plan.code, duration_days=max(1, days), quota_limit=None, created_by=admin_id
     )
     await svc.repo.resolve_payment_request(req_id, "approved", admin_id, issued_key=key_row["key_code"])
     await reply_target(
         update,
-        f"✅ Approved request <b>#{req_id}</b>. Issued key: <code>{escape(key_row['key_code'])}</code>",
+        f"✅ Approved request <b>#{req_id}</b> ({plan.code}, {days}d). Issued key: <code>{escape(key_row['key_code'])}</code>",
     )
     try:
         await context.bot.send_message(

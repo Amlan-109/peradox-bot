@@ -27,7 +27,7 @@ def test_bilingual_string_parity() -> None:
     assert set(STRINGS["en"].keys()) == set(STRINGS["bn"].keys())
     assert "Peradox" in t("en", "welcome_hub", bot_name="Peradox")
     assert "Peradox" in t("bn", "welcome_hub", bot_name="Peradox")
-    assert "@amlan110" in t("en", "trial_exhausted", price="$10 USDT", admin="@amlan110")
+    assert "@amlan110" in t("en", "trial_exhausted", price="$6 USDT / 7 days", admin="@amlan110", channel="@channel")
 
 
 def test_keyboards_build() -> None:
@@ -42,7 +42,7 @@ def test_keyboards_build() -> None:
     assert len(build_help_keyboard().inline_keyboard) == 3
     assert len(build_admins_keyboard().inline_keyboard) == 3
     assert len(build_channel_gate_keyboard("https://t.me/example").inline_keyboard) == 2
-    assert len(build_paywall_keyboard("$10 USDT / Weekly").inline_keyboard) == 3
+    assert len(build_paywall_keyboard().inline_keyboard) == 5
 
 
 def test_build_application_requires_real_token(tmp_path: Path) -> None:
