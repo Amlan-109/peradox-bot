@@ -92,6 +92,7 @@ class Settings:
     require_opt_in: bool
     rate_limit_per_minute: int
     playwright_proxy: str = ""
+    admin_contact_2: str = "@SOAIBISLAM07"
     default_locale: str = "en_US"
     default_locale_mode: str = "normal"
     default_transport: str = "mbasic"
@@ -100,7 +101,7 @@ class Settings:
     bulk_concurrency: int = 12
     playwright_timeout: float = 25.0
     channel_bonus: int = 25
-    gift_key_code: str = "PRX-AM00-SI11-PX10"
+    gift_key_code: str = ""
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "Settings":
@@ -128,7 +129,10 @@ class Settings:
             bot_token=bot_token,
             bot_name=os.getenv("BOT_NAME", "Peradox").strip() or "Peradox",
             admin_contact=os.getenv("ADMIN_CONTACT", "@amlan110").strip() or "@amlan110",
-            admin_usernames=_parse_admin_usernames(os.getenv("ADMIN_USERNAMES", "amlan110")),
+            admin_contact_2=os.getenv("ADMIN_CONTACT_2", "@soaibislam07").strip() or "@soaibislam07",
+            admin_usernames=_parse_admin_usernames(
+                os.getenv("ADMIN_USERNAMES", "amlan110,soaibislam07")
+            ),
             admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS", "")),
             required_channel_id=os.getenv("REQUIRED_CHANNEL_ID", "").strip(),
             required_channel_url=os.getenv("REQUIRED_CHANNEL_URL", "").strip(),
@@ -157,8 +161,7 @@ class Settings:
             bulk_max_bytes=max(1024, int(os.getenv("BULK_MAX_BYTES", "262144"))),
             bulk_concurrency=max(1, min(24, int(os.getenv("BULK_CONCURRENCY", "12")))),
             channel_bonus=max(0, int(os.getenv("CHANNEL_BONUS", "25"))),
-            gift_key_code=os.getenv("GIFT_KEY_CODE", "PRX-AM00-SI11-PX10").strip().upper()
-            or "PRX-AM00-SI11-PX10",
+            gift_key_code=os.getenv("GIFT_KEY_CODE", "").strip().upper(),
         )
 
     def ensure_directories(self) -> None:
@@ -173,6 +176,12 @@ class Settings:
     @property
     def cheapest_plan(self) -> Plan:
         return PLANS[0]
+
+    @property
+    def admin_contacts(self) -> str:
+        """All operator handles, for user-facing contact lines."""
+        handles = [self.admin_contact, self.admin_contact_2]
+        return " or ".join(dict.fromkeys(h for h in handles if h))
 
     def is_admin(self, user_id: int | None, username: str | None) -> bool:
         """Return True if the Telegram user matches configured admin IDs or usernames."""

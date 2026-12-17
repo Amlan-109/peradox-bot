@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from html import escape
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
+from peradox.db.repository import utcnow
 from peradox.handlers.context import (
     check_channel_gate,
     clear_pending_state,
@@ -49,11 +51,17 @@ async def account_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
     elif active_key:
         limit_str = "Unlimited" if active_key["quota_limit"] is None else str(active_key["quota_limit"])
+        expires_raw = str(active_key["expires_at"] or "")
+        try:
+            days_left = max(0, (datetime.fromisoformat(expires_raw) - utcnow()).days)
+        except ValueError:
+            days_left = 0
         plan_block = (
             f"• Plan: <b>{escape(active_key['plan_name'])}</b>\n"
             f"• API Key: <code>{escape(active_key['key_code'])}</code>\n"
             f"• Key Usage: <b>{active_key['quota_used']} / {limit_str}</b>\n"
-            f"• Expires: <code>{escape(str(active_key['expires_at'])[:19])} UTC</code>"
+            f"• Days Left: <b>{days_left}</b>\n"
+            f"• Expires: <code>{escape(expires_raw[:19])} UTC</code>"
         )
     else:
         plan_block = (

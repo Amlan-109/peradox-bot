@@ -16,13 +16,13 @@ from peradox.services.exporter import write_users_csv
 def admin_only(
     func: Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, None]],
 ) -> Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, None]]:
-    """Decorator enforcing that the caller matches ADMIN_IDS or ADMIN_USERNAMES."""
+    """Decorator enforcing that the caller's numeric ID is in ADMIN_IDS."""
 
     @wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         tg_user = update.effective_user
         svc = get_services(context)
-        if tg_user is None or not svc.settings.is_admin(tg_user.id, tg_user.username):
+        if tg_user is None or not svc.settings.is_admin_id(tg_user.id):
             await reply_target(update, "⛔ Admin access required.")
             return
         await ensure_user(update, context)
@@ -44,15 +44,17 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"🛡 <b>{escape(svc.settings.bot_name)} Admin Panel</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"• Users: <b>{stats['total_users']}</b> | Active Keys: <b>{stats['active_keys']}</b>\n"
+            f"• Unsold Keys: <b>{stats['unused_keys']}</b>\n"
             f"• Pending Payments: <b>{stats['pending_payments']}</b>\n"
             f"• Opt-In Contacts: <b>{stats['total_contacts']}</b>\n"
             f"• Gift Users: <b>{stats['gift_users']}</b>\n"
             f"• Sent: <b>{stats['total_sent']}</b> | Failed/Blocked: <b>{stats['total_failed']}</b>\n\n"
             f"<b>Commands:</b>\n"
-            f"• <code>/genkey &lt;plan&gt; &lt;days&gt; [quota] [count]</code>\n"
+            f"• <code>/genkey &lt;plan&gt; &lt;days&gt; [quota|unlimited] [count]</code>\n"
+            f"• <code>/stock</code> — unsold keys per tier\n"
             f"• <code>/giftkey</code> — show the gift code, or grant it to a user\n"
             f"• <code>/revokegift &lt;user_id&gt;</code>\n"
-            f"• <code>/revokekey &lt;key&gt;</code>\n"
+            f"• <code>/revokekey &lt;key&gt; [unbind]</code>\n"
             f"• <code>/payments</code> — View pending payment requests\n"
             f"• <code>/approve &lt;req_id&gt; [plan] [days]</code>\n"
             f"• <code>/reject &lt;req_id&gt;</code>\n"
@@ -73,7 +75,7 @@ async def genkey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     try:
         days = int(args[1]) if len(args) >= 2 else 7
         quota = None if len(args) < 3 or args[2].lower() == "unlimited" else int(args[2])
-        count = min(20, max(1, int(args[3]))) if len(args) >= 4 else 1
+        count = min(500, max(1, int(args[3]))) if len(args) >= 4 else 1
     except ValueError:
         await reply_target(update, "❌ Usage: <code>/genkey &lt;plan&gt; &lt;days&gt; [quota|unlimited] [count]</code>")
         return
@@ -99,10 +101,34 @@ async def genkey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 @admin_only
+async def stock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/stock — Unsold key counts and the next few per tier."""
+    svc = get_services(context)
+    counts = await svc.repo.count_unsold_keys()
+    if not counts:
+        await reply_target(update, "📦 Stock is empty. Run <code>/genkey</code>.")
+        return
+
+    lines = ["📦 <b>Unsold Key Stock</b>\n"]
+    total = 0
+    for plan_name in sorted(counts):
+        n = counts[plan_name]
+        total += n
+        lines.append(f"• <b>{escape(plan_name)}</b>: {n}")
+        for row in await svc.repo.list_unsold_keys(plan_name, limit=3):
+            lines.append(f"   <code>{escape(row['key_code'])}</code>")
+    lines.append(f"\n<b>Total unsold: {total}</b>")
+    await reply_target(update, "\n".join(lines))
+
+
+@admin_only
 async def giftkey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/giftkey [user_id] — show the gift code, or grant it straight to a user."""
     svc = get_services(context)
     code = svc.settings.gift_key_code
+    if not code:
+        await reply_target(update, "⚠️ <code>GIFT_KEY_CODE</code> is not configured in environment.")
+        return
 
     if not context.args:
         count = await svc.repo.count_gifts()
@@ -169,17 +195,21 @@ async def revokegift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 @admin_only
 async def revokekey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/revokekey <key>"""
+    """/revokekey <key> [unbind]"""
     if not context.args:
-        await reply_target(update, "❌ Usage: <code>/revokekey &lt;key&gt;</code>")
+        await reply_target(update, "❌ Usage: <code>/revokekey &lt;key&gt; [unbind]</code>")
         return
     svc = get_services(context)
     key_code = context.args[0].strip().upper()
-    ok = await svc.repo.revoke_api_key(key_code)
-    if ok:
-        await reply_target(update, f"🚫 Revoked key <code>{escape(key_code)}</code>.")
+    unbind = len(context.args) > 1 and context.args[1].lower() == "unbind"
+    await svc.repo.revoke_api_key(key_code, unbind=unbind)
+    if unbind:
+        await reply_target(
+            update,
+            f"♻️ Key <code>{escape(key_code)}</code> unbound and reset. It can be sold again.",
+        )
     else:
-        await reply_target(update, f"⚠️ Key <code>{escape(key_code)}</code> not found.")
+        await reply_target(update, f"🚫 Revoked key <code>{escape(key_code)}</code>.")
 
 
 @admin_only

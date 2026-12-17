@@ -8,6 +8,7 @@ from telegram import (
     KeyboardButton,
     ReplyKeyboardMarkup,
 )
+from peradox.config import PLANS
 from peradox.locales import LOCALE_LABELS, clamp_page, page_count, page_slice
 
 
@@ -157,18 +158,50 @@ def build_channel_gate_keyboard(channel_url: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def build_paywall_keyboard(price_label: str) -> InlineKeyboardMarkup:
-    """Inline keyboard shown when free trial limit is reached."""
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton(f"💎 Buy API Key ({price_label})", callback_data="sub:buy", style=STYLE_SUCCESS)],
-            [InlineKeyboardButton("🔑 Set Key", callback_data="sub:setkey", style=STYLE_PRIMARY)],
+def build_paywall_keyboard(price_label: str | None = None) -> InlineKeyboardMarkup:
+    """Paywall shown when the free trial is spent. One row per tier."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, plan in enumerate(PLANS):
+        # The caller-supplied label describes the cheapest tier; keep it there.
+        label = price_label if index == 0 and price_label else plan.short_label
+        rows.append(
             [
-                InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
-                InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
-            ],
+                InlineKeyboardButton(
+                    f"💎 {label}",
+                    callback_data=f"sub:plan:{plan.code}",
+                    style=STYLE_SUCCESS,
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton("🔑 Set Key", callback_data="sub:setkey", style=STYLE_PRIMARY)])
+    rows.append(
+        [
+            InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
+            InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
         ]
     )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_plan_keyboard() -> InlineKeyboardMarkup:
+    """Subscription tier picker. Quota is unlimited on every tier."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                f"💎 {plan.short_label}",
+                callback_data=f"sub:plan:{plan.code}",
+                style=STYLE_SUCCESS,
+            )
+        ]
+        for plan in PLANS
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton("🔑 Set Key", callback_data="sub:setkey", style=STYLE_PRIMARY),
+            InlineKeyboardButton("⬅️ Back", callback_data="nav:back"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
 
 
 def build_account_keyboard() -> InlineKeyboardMarkup:

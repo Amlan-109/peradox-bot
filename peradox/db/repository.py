@@ -190,6 +190,7 @@ class PeradoxRepository:
         quota_limit: int | None,
         created_by: int | None,
     ) -> dict[str, Any]:
+        """Insert an unsold key. `expires_at` stays NULL until redemption."""
         now = utcnow_iso()
         await self.conn.execute(
             """
@@ -227,16 +228,67 @@ class PeradoxRepository:
         )
         await self.conn.commit()
 
-    async def revoke_api_key(self, key_code: str) -> bool:
-        count = await self.conn.execute(
-            "UPDATE api_keys SET is_revoked = 1 WHERE key_code = ?", (key_code.strip(),)
-        )
+    async def revoke_api_key(self, key_code: str, unbind: bool = False) -> bool:
+        """Revoke a key. `unbind=True` also detaches it so another account can redeem it."""
+        code = key_code.strip()
+        if unbind:
+            await self.conn.execute(
+                """
+                UPDATE api_keys
+                SET is_revoked = 0, redeemed_by = NULL, redeemed_at = NULL,
+                    expires_at = NULL, quota_used = 0
+                WHERE key_code = ?
+                """,
+                (code,),
+            )
+        else:
+            await self.conn.execute(
+                "UPDATE api_keys SET is_revoked = 1 WHERE key_code = ?", (code,)
+            )
         await self.conn.execute(
             "UPDATE users SET active_key = NULL, updated_at = ? WHERE active_key = ?",
-            (utcnow_iso(), key_code.strip()),
+            (utcnow_iso(), code),
         )
         await self.conn.commit()
-        return count > 0
+        return True
+
+    async def expire_due_keys(self) -> int:
+        """Mark expired keys revoked and detach them from their holders."""
+        now = utcnow_iso()
+        await self.conn.execute(
+            "UPDATE users SET active_key = NULL, updated_at = ? WHERE active_key IN "
+            "(SELECT key_code FROM api_keys WHERE expires_at IS NOT NULL "
+            "AND expires_at <= ? AND is_revoked = 0)",
+            (now, now),
+        )
+        count = await self.conn.execute(
+            "UPDATE api_keys SET is_revoked = 1 WHERE expires_at IS NOT NULL "
+            "AND expires_at <= ? AND is_revoked = 0",
+            (now,),
+        )
+        await self.conn.commit()
+        return count
+
+    async def list_unsold_keys(self, plan_name: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """Unsold, unrevoked keys, optionally filtered to one plan."""
+        if plan_name:
+            return await self.conn.fetchall(
+                "SELECT key_code, plan_name FROM api_keys WHERE redeemed_by IS NULL "
+                "AND is_revoked = 0 AND plan_name = ? ORDER BY id LIMIT ?",
+                (plan_name, limit),
+            )
+        return await self.conn.fetchall(
+            "SELECT key_code, plan_name FROM api_keys WHERE redeemed_by IS NULL "
+            "AND is_revoked = 0 ORDER BY id LIMIT ?",
+            (limit,),
+        )
+
+    async def count_unsold_keys(self) -> dict[str, int]:
+        rows = await self.conn.fetchall(
+            "SELECT plan_name, COUNT(*) AS cnt FROM api_keys WHERE redeemed_by IS NULL "
+            "AND is_revoked = 0 GROUP BY plan_name"
+        )
+        return {r["plan_name"]: int(r["cnt"]) for r in rows}
 
     async def consume_quota(
         self, user_id: int, source: str, key_code: str | None = None

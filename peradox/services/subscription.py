@@ -74,7 +74,7 @@ class SubscriptionService:
         """Validate and bind an API key, or the shared gift code."""
         key_code = raw_key.strip().upper()
 
-        if key_code == self.settings.gift_key_code:
+        if self.settings.gift_key_code and key_code == self.settings.gift_key_code:
             if await self.repo.has_gift(user_id):
                 return False, "gift_already", self._gift_row(user_id)
             await self.repo.redeem_gift(user_id, key_code)
@@ -106,7 +106,7 @@ class SubscriptionService:
         key_code = user.get("active_key")
         if not key_code:
             return None
-        if key_code == self.settings.gift_key_code:
+        if self.settings.gift_key_code and key_code == self.settings.gift_key_code:
             return None
         key = await self.repo.get_api_key(key_code)
         if not key or key["is_revoked"] or key["redeemed_by"] != user["user_id"]:
