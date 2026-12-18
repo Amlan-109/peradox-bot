@@ -219,14 +219,23 @@ _LAUNCH_ARGS = [
     "--disable-gpu",
     "--disable-extensions",
     "--disable-background-networking",
+    "--disable-software-rasterizer",
     "--disable-blink-features=AutomationControlled",
-    "--js-flags=--max-old-space-size=256",
+    "--disable-features=TranslateUI,BackForwardCache,MediaRouter",
+    "--renderer-process-limit=1",
+    "--js-flags=--max-old-space-size=192",
 ]
 
 _RECOVERY_URL = TRANSPORTS["mbasic"][0]  # kept for back-compat
 
 _BLOCK_LIGHT = {"image", "media", "font", "stylesheet", "script"}
 _BLOCK_HEAVY = {"image", "media", "font"}
+
+_STEALTH_JS = "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+
+# One attempt must fit comfortably inside the caller's per-number budget.
+_ATTEMPT_TIMEOUT_S = 12.0
+_MAX_SENDS_PER_BROWSER = 60
 
 
 def _make_router(light: bool):
@@ -246,31 +255,65 @@ def _make_router(light: bool):
 
 
 class _BrowserManager:
-    """One long-lived Chromium shared across all sends (Render Free has 512 MB)."""
+    """One long-lived Chromium, recycled on demand and on a send budget."""
 
     def __init__(self) -> None:
         self._pw = None
         self._browser = None
         self._lock = asyncio.Lock()
+        self._sends = 0
+        self._generation = 0
+
+    @property
+    def generation(self) -> int:
+        return self._generation
 
     async def get(self):
         async with self._lock:
             if self._browser is None or not self._browser.is_connected():
-                from playwright.async_api import async_playwright
-
-                self._pw = await async_playwright().start()
-                self._browser = await self._pw.chromium.launch(
-                    headless=True, args=_LAUNCH_ARGS
-                )
+                await self._launch_locked()
             return self._browser
 
+    async def _launch_locked(self) -> None:
+        from playwright.async_api import async_playwright
+
+        await self._stop_locked()
+        self._pw = await async_playwright().start()
+        self._browser = await self._pw.chromium.launch(headless=True, args=_LAUNCH_ARGS)
+        self._sends = 0
+        self._generation += 1
+
+    async def _stop_locked(self) -> None:
+        browser, pw = self._browser, self._pw
+        self._browser = None
+        self._pw = None
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if pw is not None:
+            try:
+                await pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def release(self) -> None:
+        """Called after every send; retires the browser before it grows stale."""
+        async with self._lock:
+            self._sends += 1
+            if self._sends >= _MAX_SENDS_PER_BROWSER and self._browser is not None:
+                await self._stop_locked()
+
+    async def recycle(self, generation: int) -> None:
+        """Relaunch, but only if another worker hasn't already done it."""
+        async with self._lock:
+            if self._generation == generation:
+                await self._launch_locked()
+
     async def close(self) -> None:
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
-        if self._pw is not None:
-            await self._pw.stop()
-            self._pw = None
+        async with self._lock:
+            await self._stop_locked()
 
 
 async def _settle(page, timeout_ms: int = 3_000) -> None:
@@ -281,12 +324,39 @@ async def _settle(page, timeout_ms: int = 3_000) -> None:
         pass
 
 
+async def _body_text(page) -> str:
+    try:
+        return await page.inner_text("body", timeout=2_000)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 _RESULT_RE = (
     "sent a code|we sent|enter the code|captcha|could not find|couldn't find|no account"
 )
 
+_COOKIE_SELECTORS = (
+    "[data-cookiebanner='accept_button']",
+    "[aria-label='Allow all cookies']",
+    "[aria-label='Only allow essential cookies']",
+    "button:has-text('Allow all cookies')",
+    "button:has-text('Only allow essential cookies')",
+)
 
-async def _wait_marker(page, pattern: str = _RESULT_RE, timeout_ms: int = 5_000) -> None:
+
+async def _dismiss_cookies(page) -> None:
+    """Clear Facebook's consent interstitial; it hides the phone field."""
+    for selector in _COOKIE_SELECTORS:
+        try:
+            button = page.locator(selector).first
+            if await button.count() and await button.is_visible():
+                await button.click(timeout=1_500)
+                return
+        except Exception:  # noqa: BLE001
+            continue
+
+
+async def _wait_marker(page, pattern: str = _RESULT_RE, timeout_ms: int = 4_000) -> None:
     """Return as soon as the page says something, instead of sleeping blind."""
     try:
         await page.wait_for_function(
@@ -297,6 +367,16 @@ async def _wait_marker(page, pattern: str = _RESULT_RE, timeout_ms: int = 5_000)
         pass
 
 
+async def _submit(page, timeout_ms: int = 4_000) -> bool:
+    try:
+        await page.locator(
+            "input[type='submit'], button[type='submit'], [role='button'][type='submit']"
+        ).first.click(timeout=timeout_ms)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def _trigger_facebook_sms_otp(
     page, recipient: str, locale: str = "en_US", transport: str = "mbasic"
 ) -> tuple[bool, str]:
@@ -304,43 +384,64 @@ async def _trigger_facebook_sms_otp(
     base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
     try:
         await page.goto(
-            f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=10_000
+            f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=12_000
         )
     except Exception:  # noqa: BLE001
-        return False, "timeout: recovery page did not load"
+        return False, f"timeout: {transport} page did not load"
+
+    await _dismiss_cookies(page)
 
     field = page.locator(selectors).first
     try:
-        await field.wait_for(state="visible", timeout=5_000)
+        await field.wait_for(state="visible", timeout=4_000)
     except Exception:  # noqa: BLE001
-        return False, "selector not found on recovery page"
-    await field.fill(recipient)
-    await page.locator("input[type='submit']").first.click()
+        await _dismiss_cookies(page)
+        try:
+            await field.wait_for(state="visible", timeout=3_000)
+        except Exception:  # noqa: BLE001
+            return False, f"selector not found ({transport})"
+
+    try:
+        await field.fill(recipient)
+    except Exception:  # noqa: BLE001
+        return False, f"could not type the number ({transport})"
+
+    if not await _submit(page):
+        return False, f"submit not clickable ({transport})"
+
     await _wait_marker(page)
+    text = (await _body_text(page)).lower()
 
-    html = (await page.content()).lower()
-
-    if "captcha" in html:
+    # A confirmation is proof the SMS left; check it before anything else.
+    if any(m in text for m in ("sent a code", "we sent", "enter the code")):
+        return True, ""
+    if "captcha" in text:
         return False, "Facebook served a CAPTCHA"
-    if "no account" in html or "couldn't find" in html or "could not find" in html:
+    if any(
+        m in text
+        for m in ("no account", "couldn't find", "could not find", "not find your account")
+    ):
         return False, "No Facebook account for that number"
 
     # Pick the SMS channel when the chooser appears.
     try:
         chooser = page.locator("xpath=//label[contains(., 'SMS')] | //input[@value='sms']")
         if await chooser.count() > 0:
-            await chooser.first.click()
-            await page.locator("input[type='submit']").first.click()
+            await chooser.first.click(timeout=3_000)
+            await _submit(page, 3_000)
             await _wait_marker(page, "sent a code|we sent|enter the code|captcha", 4_000)
     except Exception:  # noqa: BLE001
         pass
 
-    html = (await page.content()).lower()
-    if any(m in html for m in ("sent a code", "we sent", "enter the code")):
+    text = (await _body_text(page)).lower()
+    if any(m in text for m in ("sent a code", "we sent", "enter the code")):
         return True, ""
-    if "captcha" in html:
+    if "captcha" in text:
         return False, "Facebook served a CAPTCHA after submit"
-    return False, "SMS code not confirmed as sent"
+    return False, f"SMS code not confirmed as sent ({transport})"
+
+
+_FINAL_REASONS = ("No Facebook account", "Facebook served a CAPTCHA")
 
 
 class PlaywrightMessagingProvider:
@@ -348,12 +449,9 @@ class PlaywrightMessagingProvider:
 
     name = "playwright"
 
-    def __init__(self, default_proxy: str | None = None, concurrency: int = 12) -> None:
+    def __init__(self, default_proxy: str | None = None, concurrency: int = 4) -> None:
         self.default_proxy = default_proxy
         self._browsers = _BrowserManager()
-        self._ctx = None
-        self._ctx_key: tuple | None = None
-        self._ctx_lock = asyncio.Lock()
         self._sem = asyncio.Semaphore(max(1, concurrency))
 
     async def warm(self) -> None:
@@ -364,12 +462,6 @@ class PlaywrightMessagingProvider:
             logger.warning("browser prewarm failed: %s", exc)
 
     async def shutdown(self) -> None:
-        if self._ctx is not None:
-            try:
-                await self._ctx.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._ctx = None
         await self._browsers.close()
 
     def _context_args(self, proxy: str | None, locale: str) -> dict:
@@ -389,24 +481,39 @@ class PlaywrightMessagingProvider:
             args["proxy"] = cfg
         return args
 
-    async def _get_context(self, key: tuple, args: dict, light: bool):
-        """Reuse one browser context while proxy, locale and transport are unchanged."""
-        async with self._ctx_lock:
-            if self._ctx is not None and self._ctx_key != key:
+    async def _attempt(
+        self, recipient: str, locale: str, transport: str, context_args: dict
+    ) -> tuple[bool, str]:
+        """One transport, one fresh context. Never touches the shared browser."""
+        light = transport != "official"
+        generation = self._browsers.generation
+        context = None
+        try:
+            browser = await self._browsers.get()
+            context = await browser.new_context(**context_args)
+            await context.route("**/*", _make_router(light))
+            await context.add_init_script(_STEALTH_JS)
+            page = await context.new_page()
+            return await asyncio.wait_for(
+                _trigger_facebook_sms_otp(page, recipient, locale, transport),
+                timeout=_ATTEMPT_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            return False, f"timeout: {transport} exceeded {_ATTEMPT_TIMEOUT_S:.0f}s"
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc)
+            if "Executable doesn't exist" in message:
+                return False, "Chromium not installed (run: playwright install chromium)"
+            if "closed" in message.lower():
+                await self._browsers.recycle(generation)
+            return False, f"{transport}: {type(exc).__name__}: {message[:70]}"
+        finally:
+            if context is not None:
                 try:
-                    await self._ctx.close()
+                    await asyncio.shield(context.close())
                 except Exception:  # noqa: BLE001
                     pass
-                self._ctx = None
-            if self._ctx is None:
-                browser = await self._browsers.get()
-                self._ctx = await browser.new_context(**args)
-                await self._ctx.route("**/*", _make_router(light))
-                await self._ctx.add_init_script(
-                    "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
-                )
-                self._ctx_key = key
-            return self._ctx
+            await self._browsers.release()
 
     async def send(
         self,
@@ -426,70 +533,43 @@ class PlaywrightMessagingProvider:
             body = rest
         resolved_locale = resolve_locale(locale_mode, locale)
         transport = transport if transport in TRANSPORTS else DEFAULT_TRANSPORT
-        light = transport != "official"
 
         try:
             context_args = self._context_args(proxy, resolved_locale)
         except ProxyFormatError as exc:
             return DeliveryResult(False, self.name, recipient, error=f"Bad proxy: {exc}")
 
-        await self._sem.acquire()
-        page = None
-        try:
-            context = await self._get_context(
-                (proxy or self.default_proxy, resolved_locale, light), context_args, light
-            )
-            page = await context.new_page()
+        order = [transport]
+        if fallback:
+            order.append("mbasic")
+        order = list(dict.fromkeys(order))
 
-            candidates = [transport]
-            if fallback and transport != "mbasic":
-                candidates.append("mbasic")
-
-            ok = False
-            reason = "No transport attempted"
-            for candidate in candidates:
-                ok, reason = await _trigger_facebook_sms_otp(
-                    page, recipient, resolved_locale, candidate
+        reason = "No transport attempted"
+        async with self._sem:
+            for candidate in order:
+                ok, reason = await self._attempt(
+                    recipient, resolved_locale, candidate, context_args
                 )
-                transport = candidate
-                if ok or not reason.startswith("selector not found"):
+                if ok:
+                    return DeliveryResult(
+                        success=True,
+                        provider=self.name,
+                        recipient=recipient,
+                        message_id=f"PW-{secrets.token_hex(4).upper()}",
+                        locale=resolved_locale,
+                        transport=candidate,
+                    )
+                if reason.startswith(_FINAL_REASONS):
                     break
 
-            if ok:
-                return DeliveryResult(
-                    success=True,
-                    provider=self.name,
-                    recipient=recipient,
-                    message_id=f"PW-{secrets.token_hex(4).upper()}",
-                    locale=resolved_locale,
-                    transport=transport,
-                )
-            return DeliveryResult(
-                success=False,
-                provider=self.name,
-                recipient=recipient,
-                error=reason,
-                locale=resolved_locale,
-                transport=transport,
-            )
-        except Exception as exc:  # noqa: BLE001
-            # A dead context must not poison the next send.
-            self._ctx = None
-            self._ctx_key = None
-            await self._browsers.close()
-            return DeliveryResult(
-                success=False,
-                provider=self.name,
-                recipient=recipient,
-                error=f"Playwright error: {str(exc)[:90]}",
-            )
-        finally:
-            if page is not None:
-                try:
-                    await page.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            self._sem.release()
+        return DeliveryResult(
+            success=False,
+            provider=self.name,
+            recipient=recipient,
+            error=reason,
+            locale=resolved_locale,
+            transport=transport,
+        )
 
 
 def build_provider(settings: Settings) -> MessagingProvider:
@@ -497,7 +577,7 @@ def build_provider(settings: Settings) -> MessagingProvider:
     if settings.sms_provider == "playwright":
         return PlaywrightMessagingProvider(
             getattr(settings, "playwright_proxy", None),
-            getattr(settings, "bulk_concurrency", 12),
+            getattr(settings, "bulk_concurrency", 4),
         )
     if settings.sms_provider == "twilio":
         return TwilioMessagingProvider(

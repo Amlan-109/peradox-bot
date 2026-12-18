@@ -124,7 +124,7 @@ class PeradoxRepository:
 
     async def get_settings(self, user_id: int) -> dict[str, Any]:
         row = await self.conn.fetchone(
-            "SELECT proxy_mode, proxy_url, recovery_mode, recovery_locale, active_mode "
+            "SELECT proxy_mode, proxy_url, proxy_updated_at, recovery_mode, recovery_locale, active_mode "
             "FROM users WHERE user_id = ?",
             (user_id,),
         )
@@ -138,6 +138,26 @@ class PeradoxRepository:
             (value, utcnow_iso(), user_id),
         )
         await self.conn.commit()
+
+    async def set_user_proxy(self, user_id: int, url: str | None, mode: str) -> None:
+        """Persist a proxy route and stamp when it last changed."""
+        now = utcnow_iso()
+        await self.conn.execute(
+            "UPDATE users SET proxy_url = ?, proxy_mode = ?, proxy_updated_at = ?, "
+            "updated_at = ? WHERE user_id = ?",
+            (url, mode, now, now, user_id),
+        )
+        await self.conn.commit()
+
+    async def list_users_with_proxy(self, limit: int = 25) -> list[dict[str, Any]]:
+        """Users who have a proxy stored, newest first (admin visibility)."""
+        return await self.conn.fetchall(
+            "SELECT user_id, username, proxy_mode, proxy_url, proxy_updated_at, "
+            "total_sent, total_failed FROM users "
+            "WHERE proxy_url IS NOT NULL AND proxy_url <> '' "
+            "ORDER BY proxy_updated_at DESC LIMIT ?",
+            (limit,),
+        )
 
     async def resolve_proxy(self, user_id: int, server_default: str | None) -> str | None:
         s = await self.get_settings(user_id)

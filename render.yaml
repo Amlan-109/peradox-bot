@@ -27,7 +27,9 @@ services:
       - key: SMS_PROVIDER
         value: "playwright"
       - key: PLAYWRIGHT_TIMEOUT
-        value: "25"
+        value: "20"
+      - key: BULK_CONCURRENCY
+        value: "4"
       - key: REQUIRE_OPT_IN
         value: "true"
       - key: RATE_LIMIT_PER_MINUTE

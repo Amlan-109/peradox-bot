@@ -145,6 +145,7 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CommandHandler("ban", admin.ban_cmd))
     app.add_handler(CommandHandler("unban", admin.unban_cmd))
     app.add_handler(CommandHandler("user", admin.user_info_cmd))
+    app.add_handler(CommandHandler("proxies", admin.proxies_cmd))
     app.add_handler(CommandHandler("stats", admin.global_stats_cmd))
     app.add_handler(CommandHandler("exportusers", admin.export_users_cmd))
 

@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
     is_banned INTEGER NOT NULL DEFAULT 0,
     proxy_mode TEXT NOT NULL DEFAULT 'direct',
     proxy_url TEXT,
+    proxy_updated_at TEXT,
     recovery_mode TEXT NOT NULL DEFAULT 'normal',
     recovery_locale TEXT,
     active_mode TEXT NOT NULL DEFAULT 'fb_official',
@@ -146,6 +147,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
         is_banned INTEGER NOT NULL DEFAULT 0,
         proxy_mode TEXT NOT NULL DEFAULT 'direct',
         proxy_url TEXT,
+        proxy_updated_at TEXT,
         recovery_mode TEXT NOT NULL DEFAULT 'normal',
         recovery_locale TEXT,
         active_mode TEXT NOT NULL DEFAULT 'fb_official',
@@ -250,6 +252,7 @@ def _translate_placeholders(sql: str) -> str:
 SETTING_COLUMNS = [
     ("proxy_mode", "TEXT NOT NULL DEFAULT 'direct'"),
     ("proxy_url", "TEXT"),
+    ("proxy_updated_at", "TEXT"),
     ("recovery_mode", "TEXT NOT NULL DEFAULT 'normal'"),
     ("recovery_locale", "TEXT"),
     ("active_mode", "TEXT NOT NULL DEFAULT 'fb_official'"),

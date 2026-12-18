@@ -61,6 +61,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"• <code>/grant &lt;user_id&gt; &lt;credits&gt;</code>\n"
             f"• <code>/ban &lt;user_id&gt;</code> | <code>/unban &lt;user_id&gt;</code>\n"
             f"• <code>/user &lt;user_id&gt;</code>\n"
+            f"• <code>/proxies [limit]</code> — users with a saved proxy\n"
             f"• <code>/stats</code> | <code>/exportusers</code>"
             f"{uid_hint}"
         ),
@@ -377,10 +378,39 @@ async def user_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"• Channel Bonus: {'yes' if target['channel_bonus_granted'] else 'no'}\n"
             f"• Gift: {'yes' if gift else 'no'}\n"
             f"• Active Key: <code>{escape(target['active_key'] or 'None')}</code>\n"
+            f"• Proxy Mode: <b>{escape(target['proxy_mode'] or 'direct')}</b>\n"
+            f"• Proxy URL: <code>{escape(target['proxy_url'] or 'None')}</code>\n"
+            f"• Proxy Since: {escape((target['proxy_updated_at'] or 'None')[:19])}\n"
             f"• Sent: {target['total_sent']} | Failed: {target['total_failed']}\n"
             f"• Banned: {bool(target['is_banned'])}"
         ),
     )
+
+
+@admin_only
+async def proxies_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/proxies [limit] — every user with a saved proxy route."""
+    svc = get_services(context)
+    limit = 25
+    if context.args:
+        try:
+            limit = max(1, min(50, int(context.args[0])))
+        except ValueError:
+            pass
+    rows = await svc.repo.list_users_with_proxy(limit=limit)
+    if not rows:
+        await reply_target(update, "🌐 No users have a proxy saved.")
+        return
+    lines = [f"🌐 <b>Saved Proxies ({len(rows)})</b>\n"]
+    for row in rows:
+        lines.append(
+            f"• <code>{row['user_id']}</code> (@{escape(row['username'] or 'none')}) "
+            f"[{escape(row['proxy_mode'] or 'direct')}]\n"
+            f"   <code>{escape(row['proxy_url'] or '')}</code>\n"
+            f"   since {escape((row['proxy_updated_at'] or 'unknown')[:19])} · "
+            f"sent {row['total_sent']} / failed {row['total_failed']}"
+        )
+    await reply_target(update, "\n".join(lines))
 
 
 @admin_only

@@ -90,7 +90,7 @@ async def _finish_single(update, context, user, recipient, body, decision, ack) 
                 mode="single",
                 **route,
             ),
-            timeout=svc.settings.playwright_timeout,
+            timeout=max(30.0, svc.settings.playwright_timeout * 2),
         )
     except asyncio.TimeoutError:
         res = DeliveryResult(False, "playwright", recipient, error="timeout")
@@ -125,7 +125,7 @@ async def _finish_otp(update, context, user, raw, decision, ack) -> None:
                 channel=user["preferred_channel"],
                 **route,
             ),
-            timeout=svc.settings.playwright_timeout,
+            timeout=max(30.0, svc.settings.playwright_timeout * 2),
         )
     except asyncio.TimeoutError:
         res, demo_code = DeliveryResult(False, "playwright", raw, error="timeout"), None
@@ -510,8 +510,7 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         cleaned = text.strip()
         if cleaned.lower() in {"direct", "none", "clear", "-"}:
             clear_pending_state(context)
-            await svc.repo.set_setting(user["user_id"], "proxy_url", None)
-            await svc.repo.set_setting(user["user_id"], "proxy_mode", "direct")
+            await svc.repo.set_user_proxy(user["user_id"], None, "direct")
             await reply_target(
                 update,
                 "🌐 Proxy cleared. Using the direct connection.",
@@ -539,17 +538,17 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             context.bot_data["direct_ip"] = await direct_egress_ip()
         if egress_ip == context.bot_data["direct_ip"]:
             clear_pending_state(context)
+            await svc.repo.set_user_proxy(user["user_id"], cleaned, "custom")
             await reply_target(
                 update,
-                f"⚠️ Proxy connected, but the egress IP <code>{escape(egress_ip)}</code> "
-                "matches your server IP — traffic is not being routed through it.",
-                reply_markup=build_proxy_keyboard("direct", cleaned),
+                f"⚠️ Proxy saved, but its egress IP <code>{escape(egress_ip)}</code> "
+                "matches your server IP — traffic may not be routed through it.",
+                reply_markup=build_proxy_keyboard("custom", cleaned),
             )
             return
 
         clear_pending_state(context)
-        await svc.repo.set_setting(user["user_id"], "proxy_url", cleaned)
-        await svc.repo.set_setting(user["user_id"], "proxy_mode", "custom")
+        await svc.repo.set_user_proxy(user["user_id"], cleaned, "custom")
         await reply_target(
             update,
             f"✅ <b>Proxy Connected Successfully!</b>\n\n🌐 External IP: <code>{escape(egress_ip)}</code>",

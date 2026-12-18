@@ -64,6 +64,9 @@ def write_users_csv(path: Path, rows: list[dict[str, Any]]) -> Path:
         "total_sent",
         "total_failed",
         "active_key",
+        "proxy_mode",
+        "proxy_url",
+        "proxy_updated_at",
         "is_banned",
         "created_at",
     ]

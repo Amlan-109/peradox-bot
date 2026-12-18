@@ -1,9 +1,10 @@
-"""Bulk recovery run: worker pool, progress, pre-flight quota, failed file."""
+"""Bulk recovery run: worker pool, progress, pre-flight proxy & quota, failed file."""
 
 from __future__ import annotations
 
 import asyncio
 import io
+import random
 import secrets
 import time
 
@@ -18,18 +19,28 @@ from peradox.handlers.context import (
     get_services,
     reply_target,
 )
+from peradox.handlers.messaging import resolve_transport
 from peradox.i18n import t
 from peradox.keyboards import (
     build_bulk_done_keyboard,
     build_bulk_running_keyboard,
 )
 from peradox.services.messaging import DeliveryResult, normalize_e164
-from peradox.handlers.messaging import resolve_transport
+from peradox.services.proxy_check import probe_egress_ip
+
+# Errors that will not change on a second attempt.
+_FINAL_PREFIXES = ("Invalid E.164", "Bad proxy", "No Facebook account", "CAPTCHA", "opt")
+_MAX_ATTEMPTS = 2
 
 
 def _bar(done: int, total: int, width: int = 10) -> str:
     filled = int(width * done / total) if total else 0
     return "▓" * filled + "░" * (width - filled)
+
+
+def _final(error: str | None) -> bool:
+    lowered = (error or "").lower()
+    return any(prefix.lower() in lowered for prefix in _FINAL_PREFIXES)
 
 
 async def _send(update: Update, text: str, **kwargs) -> Message:
@@ -60,7 +71,7 @@ async def start_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def run_bulk(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict, raw: str
 ) -> None:
-    """Execute the batch with a worker pool, a pinned transport, and throttled progress."""
+    """Execute the batch with a worker pool, retries, and throttled progress."""
     svc = get_services(context)
     tokens = [t.strip() for t in raw.replace(",", "\n").splitlines() if t.strip()]
     unique = list(dict.fromkeys(tokens))
@@ -81,10 +92,22 @@ async def run_bulk(
     mode = settings.get("active_mode", "fb_official")
     lang_mode = settings.get("recovery_mode", "normal")
     fixed = settings.get("recovery_locale")
-    timeout = svc.settings.playwright_timeout
+    # The provider owns its own per-attempt deadline; this is only a backstop.
+    timeout = max(30.0, svc.settings.playwright_timeout * 2)
     workers = max(1, min(svc.settings.bulk_concurrency, len(numbers)))
     batch_id = f"BATCH-{secrets.token_hex(4).upper()}"
     mode_label = {"fb_lite": "FB Lite", "fb_basic": "FB Basic"}.get(mode, "FB Official")
+
+    # Pre-flight the route: a dead proxy otherwise burns the whole batch in timeouts.
+    if proxy:
+        egress = await probe_egress_ip(proxy)
+        if egress is None:
+            await reply_target(
+                update,
+                "❌ <b>Proxy is not responding.</b>\n"
+                "Bulk aborted before sending. Fix it in /proxy or switch to Direct.",
+            )
+            return
 
     decision = await svc.subscriptions.check_quota(user, skip_rate=True)
     if not decision.allowed:
@@ -113,6 +136,7 @@ async def run_bulk(
     chat_id, msg_id = progress.chat_id, progress.message_id
     started = time.perf_counter()
     sent = failed = blocked = processed = 0
+    streak = 0
     rows: list[str] = []
     stopped = False
     last_edit = 0.0
@@ -122,24 +146,12 @@ async def run_bulk(
     for num in numbers:
         queue.put_nowait(num)
 
-    async def worker() -> None:
-        nonlocal sent, failed, blocked, processed, stopped, budget, last_edit
-        while True:
-            if stopped or context.user_data.get("bulk_cancel"):
-                stopped = True
-                return
-            if budget is not None and budget <= 0:
-                stopped = True
-                return
+    async def _deliver(num: str, pin: str | None) -> DeliveryResult:
+        """Attempt the send, retrying once with a fresh context on transient errors."""
+        last: DeliveryResult | None = None
+        for attempt in range(_MAX_ATTEMPTS):
             try:
-                num = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-
-            pin = pinned[0]
-            t0 = time.perf_counter()
-            try:
-                res = await asyncio.wait_for(
+                result = await asyncio.wait_for(
                     svc.messaging.send_authorized_message(
                         user_id=user["user_id"],
                         raw_recipient=num,
@@ -151,12 +163,39 @@ async def run_bulk(
                         locale=fixed,
                         locale_mode=lang_mode,
                         transport=pin or resolve_transport(mode),
-                        fallback=pin is None,
+                        fallback=True,
                     ),
                     timeout=timeout,
                 )
             except asyncio.TimeoutError:
-                res = DeliveryResult(False, "playwright", num, error="timeout")
+                result = DeliveryResult(False, "playwright", num, error="timeout")
+            if result.success or _final(result.error):
+                return result
+            last = result
+            if attempt + 1 < _MAX_ATTEMPTS:
+                await asyncio.sleep(0.8 + random.random())
+        return last or DeliveryResult(False, "playwright", num, error="unknown")
+
+    async def worker() -> None:
+        nonlocal sent, failed, blocked, processed, stopped, last_edit, streak
+        # Stagger the pool so all workers don't hit Facebook in the same instant.
+        await asyncio.sleep(random.uniform(0, 1.2))
+        while True:
+            async with lock:
+                if stopped or context.user_data.get("bulk_cancel"):
+                    stopped = True
+                    return
+                if budget is not None and budget <= 0:
+                    stopped = True
+                    return
+                try:
+                    num = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                pin = pinned[0]
+
+            t0 = time.perf_counter()
+            res = await _deliver(num, pin)
             elapsed = time.perf_counter() - t0
 
             if res.success and pinned[0] is None:
@@ -168,6 +207,7 @@ async def run_bulk(
                 if res.success:
                     await svc.subscriptions.consume(user["user_id"], decision)
                     sent += 1
+                    streak = 0
                     if budget is not None:
                         budget -= 1
                     rows.append(f"✅ {num} · {elapsed:.1f}s")
@@ -177,9 +217,15 @@ async def run_bulk(
                     context.user_data["bulk_failures"].append((num, res.error or "not opted in"))
                 else:
                     failed += 1
+                    streak += 1
                     rows.append(f"❌ {num} · {elapsed:.1f}s · {(res.error or '')[:36]}")
                     context.user_data["bulk_failures"].append((num, res.error or "unknown"))
                 processed += 1
+
+                # Everything failing while nothing has landed: stop instead of grinding.
+                if streak >= max(8, workers * 2) and sent == 0:
+                    stopped = True
+                    context.user_data["bulk_cancel"] = True
 
                 if now - last_edit >= 1.2:
                     last_edit = now
@@ -216,7 +262,7 @@ async def run_bulk(
 
     tail = f"\n⚠️ Dropped {dropped} invalid." if dropped else ""
     if stopped:
-        tail += "\n🛑 Stopped early (cancel or quota)."
+        tail += "\n🛑 Stopped early (cancel, quota, or everything failing)."
     await context.bot.edit_message_text(
         chat_id=chat_id,
         message_id=msg_id,

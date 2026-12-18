@@ -98,8 +98,8 @@ class Settings:
     default_transport: str = "mbasic"
     bulk_max_rows: int = 2000
     bulk_max_bytes: int = 262144
-    bulk_concurrency: int = 12
-    playwright_timeout: float = 25.0
+    bulk_concurrency: int = 4
+    playwright_timeout: float = 20.0
     channel_bonus: int = 25
     gift_key_code: str = ""
 
@@ -153,13 +153,13 @@ class Settings:
             require_opt_in=_parse_bool(os.getenv("REQUIRE_OPT_IN"), default=True),
             rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "600"))),
             playwright_proxy=os.getenv("PLAYWRIGHT_PROXY", "").strip(),
-            playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "25"))),
+            playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "20"))),
             default_locale=os.getenv("DEFAULT_LOCALE", "en_US").strip() or "en_US",
             default_locale_mode=os.getenv("DEFAULT_LOCALE_MODE", "normal").strip(),
             default_transport=os.getenv("DEFAULT_TRANSPORT", "mbasic").strip(),
             bulk_max_rows=max(1, int(os.getenv("BULK_MAX_ROWS", "2000"))),
             bulk_max_bytes=max(1024, int(os.getenv("BULK_MAX_BYTES", "262144"))),
-            bulk_concurrency=max(1, min(24, int(os.getenv("BULK_CONCURRENCY", "12")))),
+            bulk_concurrency=max(1, min(8, int(os.getenv("BULK_CONCURRENCY", "4")))),
             channel_bonus=max(0, int(os.getenv("CHANNEL_BONUS", "25"))),
             gift_key_code=os.getenv("GIFT_KEY_CODE", "").strip().upper(),
         )
