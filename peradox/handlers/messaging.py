@@ -418,8 +418,8 @@ async def handle_bulk_document(update: Update, context: ContextTypes.DEFAULT_TYP
     if user is None or not update.message or not update.message.document:
         return
     doc = update.message.document
-    if doc.file_size and doc.file_size > 1_000_000:
-        await reply_target(update, "❌ File too large (max 1 MB).")
+    if doc.file_size and doc.file_size > 5_000_000:
+        await reply_target(update, "❌ File too large (max 5 MB).")
         return
 
     tg_file = await context.bot.get_file(doc.file_id)
@@ -427,6 +427,10 @@ async def handle_bulk_document(update: Update, context: ContextTypes.DEFAULT_TYP
     text_data = raw_bytes.decode("utf-8", errors="ignore")
     from peradox.handlers.bulk import run_bulk
 
+    context.user_data.pop("bulk_buffer", None)
+    context.user_data.pop("bulk_buffer_gen", None)
+    while context.user_data.get("bulk_running"):
+        await asyncio.sleep(1.0)
     await run_bulk(update, context, user, text_data)
 
 
@@ -630,9 +634,9 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if state == "bulk_recipients":
-        from peradox.handlers.bulk import run_bulk
+        from peradox.handlers.bulk import queue_bulk_text
 
-        await run_bulk(update, context, user, text)
+        await queue_bulk_text(update, context, user, text)
         return
 
     if state == "otp_send_phone":

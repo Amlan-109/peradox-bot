@@ -29,8 +29,21 @@ from peradox.services.messaging import DeliveryResult, normalize_e164
 from peradox.services.proxy_check import probe_egress_ip
 
 # Errors that will not change on a second attempt.
-_FINAL_PREFIXES = ("Invalid E.164", "Bad proxy", "No Facebook account", "CAPTCHA", "opt")
+_FINAL_PREFIXES = (
+    "Invalid E.164",
+    "Bad proxy",
+    "No Facebook account",
+    "CAPTCHA",
+    "opt",
+    "exceeded",
+)
 _MAX_ATTEMPTS = 2
+_MAX_FAILURE_FILE_ROWS = 5000
+
+# Telegram splits long pastes into ~4k chunks. Merge them before running.
+_BUFFER_KEY = "bulk_buffer"
+_BUFFER_GEN = "bulk_buffer_gen"
+_DEBOUNCE_S = 2.5
 
 
 def _bar(done: int, total: int, width: int = 10) -> str:
@@ -60,12 +73,39 @@ async def start_bulk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if await check_and_prompt_quota(update, context, user) is None:
         return
     clear_pending_state(context)
+    context.user_data.pop(_BUFFER_KEY, None)
+    context.user_data.pop(_BUFFER_GEN, None)
     context.user_data["awaiting"] = "bulk_recipients"
     await reply_target(
         update,
         "📋 <b>Bulk SMS Send</b>\n\n"
-        "Paste phone numbers (one per line) or upload a <code>.txt</code> file directly.",
+        "Paste phone numbers (one per line) or upload a <code>.txt</code> file directly.\n"
+        "For 2–3k numbers the file upload is faster and safer.",
     )
+
+
+async def queue_bulk_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict, text: str
+) -> None:
+    """Merge Telegram's message chunks into one batch, then run it."""
+    context.user_data.setdefault(_BUFFER_KEY, []).append(text)
+    generation = context.user_data.get(_BUFFER_GEN, 0) + 1
+    context.user_data[_BUFFER_GEN] = generation
+
+    # Wait for any sibling chunk to land. Only the last one proceeds.
+    await asyncio.sleep(_DEBOUNCE_S)
+    if context.user_data.get(_BUFFER_GEN) != generation:
+        return
+
+    chunks = context.user_data.pop(_BUFFER_KEY, [])
+    context.user_data.pop(_BUFFER_GEN, None)
+    context.user_data["awaiting"] = "bulk_recipients"
+
+    # Serialise batches so two runs never share the cancel/failure slots.
+    while context.user_data.get("bulk_running"):
+        await asyncio.sleep(1.0)
+
+    await run_bulk(update, context, user, "\n".join(chunks))
 
 
 async def run_bulk(
@@ -83,7 +123,9 @@ async def run_bulk(
         return
     if len(numbers) > svc.settings.bulk_max_rows:
         await reply_target(
-            update, f"❌ {len(numbers)} numbers — max {svc.settings.bulk_max_rows} per batch."
+            update,
+            f"❌ {len(numbers)} numbers — max {svc.settings.bulk_max_rows} per batch.\n"
+            "Raise BULK_MAX_ROWS in .env or split the file.",
         )
         return
 
@@ -121,6 +163,7 @@ async def run_bulk(
             t(user["language"], "quota_preflight", have=budget, want=len(numbers)),
         )
 
+    context.user_data["bulk_running"] = True
     context.user_data["bulk_cancel"] = False
     context.user_data["bulk_failures"] = []
 
@@ -130,7 +173,8 @@ async def run_bulk(
 
     progress = await _send(
         update,
-        f"<b>BULK RECOVERY • {mode_label}</b>\n{_bar(0, len(numbers))} 0/{len(numbers)} (0%)",
+        f"<b>BULK RECOVERY • {mode_label}</b>\n"
+        f"{_bar(0, len(numbers))} 0/{len(numbers)} (0%) · {workers} workers",
         reply_markup=build_bulk_running_keyboard(),
     )
     chat_id, msg_id = progress.chat_id, progress.message_id
@@ -147,7 +191,7 @@ async def run_bulk(
         queue.put_nowait(num)
 
     async def _deliver(num: str, pin: str | None) -> DeliveryResult:
-        """Attempt the send, retrying once with a fresh context on transient errors."""
+        """Attempt the send, retrying once on transient errors."""
         last: DeliveryResult | None = None
         for attempt in range(_MAX_ATTEMPTS):
             try:
@@ -177,7 +221,7 @@ async def run_bulk(
         return last or DeliveryResult(False, "playwright", num, error="unknown")
 
     async def worker() -> None:
-        nonlocal sent, failed, blocked, processed, stopped, last_edit, streak
+        nonlocal sent, failed, blocked, processed, stopped, last_edit, streak, budget
         # Stagger the pool so all workers don't hit Facebook in the same instant.
         await asyncio.sleep(random.uniform(0, 1.2))
         while True:
@@ -223,17 +267,20 @@ async def run_bulk(
                 processed += 1
 
                 # Everything failing while nothing has landed: stop instead of grinding.
-                if streak >= max(8, workers * 2) and sent == 0:
+                if processed >= 20 and sent == 0 and streak >= max(10, workers // 2):
                     stopped = True
                     context.user_data["bulk_cancel"] = True
 
-                if now - last_edit >= 1.2:
+                if now - last_edit >= 1.5:
                     last_edit = now
+                    rate = processed / max(now - started, 0.01)
+                    left = len(numbers) - processed
+                    eta = left / rate if rate > 0 else 0
                     snapshot = (
                         f"<b>BULK RECOVERY • {mode_label}</b>\n"
                         f"{_bar(processed, len(numbers))} {processed}/{len(numbers)} "
-                        f"({int(100 * processed / len(numbers))}%) "
-                        f"· {now - started:.0f}s · {processed / max(now - started, 0.01):.1f}/s\n"
+                        f"({int(100 * processed / len(numbers))}%) · {now - started:.0f}s "
+                        f"· {rate:.1f}/s · ETA {eta / 60:.0f}m\n"
                         f"OTP Sent: {sent} · Failed: {failed} · Blocked: {blocked}\n"
                         + "\n".join(rows[-8:])
                     )
@@ -249,33 +296,39 @@ async def run_bulk(
                 except Exception:  # noqa: BLE001
                     pass
 
-    await asyncio.gather(*(worker() for _ in range(workers)))
+    try:
+        await asyncio.gather(*(worker() for _ in range(workers)))
 
-    failures = context.user_data.get("bulk_failures") or []
-    if failures:
-        buf = "\n".join(f"{n}\t{why}" for n, why in failures)
-        await update.effective_chat.send_document(
-            document=io.BytesIO(buf.encode()),
-            filename=f"failed_{batch_id}.txt",
-            caption=f"Failed ({len(failures)}) · {batch_id}",
+        failures = context.user_data.get("bulk_failures") or []
+        if failures:
+            head = failures[:_MAX_FAILURE_FILE_ROWS]
+            buf = "\n".join(f"{n}\t{why}" for n, why in head)
+            if len(failures) > len(head):
+                buf += f"\n# truncated, {len(failures) - len(head)} more"
+            await update.effective_chat.send_document(
+                document=io.BytesIO(buf.encode()),
+                filename=f"failed_{batch_id}.txt",
+                caption=f"Failed ({len(failures)}) · {batch_id}",
+            )
+
+        tail = f"\n⚠️ Dropped {dropped} invalid." if dropped else ""
+        if stopped:
+            tail += "\n🛑 Stopped early (cancel, quota, or everything failing)."
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=msg_id,
+            text=(
+                f"<b>BULK RECOVERY • {mode_label} • COMPLETE</b>\n"
+                f"{_bar(processed, len(numbers))} {processed}/{len(numbers)} "
+                f"· {time.perf_counter() - started:.0f}s\n"
+                f"OTP Sent: {sent} · Failed: {failed} · Blocked: {blocked}{tail}\n\n"
+                + "\n".join(rows[-10:]) + "\n\nDone • files delivered below"
+            ),
+            reply_markup=build_bulk_done_keyboard(bool(failures)),
         )
-
-    tail = f"\n⚠️ Dropped {dropped} invalid." if dropped else ""
-    if stopped:
-        tail += "\n🛑 Stopped early (cancel, quota, or everything failing)."
-    await context.bot.edit_message_text(
-        chat_id=chat_id,
-        message_id=msg_id,
-        text=(
-            f"<b>BULK RECOVERY • {mode_label} • COMPLETE</b>\n"
-            f"{_bar(processed, len(numbers))} {processed}/{len(numbers)} "
-            f"· {time.perf_counter() - started:.0f}s\n"
-            f"OTP Sent: {sent} · Failed: {failed} · Blocked: {blocked}{tail}\n\n"
-            + "\n".join(rows[-10:]) + "\n\nDone • files delivered below"
-        ),
-        reply_markup=build_bulk_done_keyboard(bool(failures)),
-    )
-    clear_pending_state(context)
+    finally:
+        context.user_data["bulk_running"] = False
+        clear_pending_state(context)
 
 
 async def bulk_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -296,7 +349,7 @@ async def bulk_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if not failures:
             await reply_target(update, "No failures in the last batch.")
             return
-        buf = "\n".join(f"{n}\t{why}" for n, why in failures)
+        buf = "\n".join(f"{n}\t{why}" for n, why in failures[:_MAX_FAILURE_FILE_ROWS])
         await update.effective_chat.send_document(
             document=io.BytesIO(buf.encode()),
             filename="failed_retry.txt",
