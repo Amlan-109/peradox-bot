@@ -1,0 +1,284 @@
+"""Batch lifecycle: persistence first, network second. Resumable by design."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import csv
+import logging
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from peradox.config import Settings
+from peradox.db.repository import PeradoxRepository
+from peradox.engine.geo import GeoProfile
+from peradox.engine.pool import ProxyPool
+from peradox.engine.trigger import RETRYABLE, TERMINAL, Trigger
+from peradox.services.proxy_check import parse_gateway
+
+logger = logging.getLogger("peradox.engine.batch")
+
+RUNNING: dict[str, asyncio.Task] = {}
+CANCELLED: set[str] = set()
+
+STATE_KEYS = {
+    "OK_SMS": "ok",
+    "NO_ACCOUNT": "no_account",
+    "CHECKPOINT": "checkpoint",
+    "2FA": "twofa",
+    "RATE_LIMITED": "throttled",
+    "PROXY_FAIL": "proxy_fail",
+    "UNKNOWN": "unknown",
+}
+
+
+def new_batch_id() -> str:
+    return f"BATCH-{secrets.token_hex(4).upper()}"
+
+
+def _bar(done: int, total: int, width: int = 10) -> str:
+    filled = int(width * done / total) if total else 0
+    return "▓" * filled + "░" * (width - filled)
+
+
+def running_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🛑 Cancel", callback_data="bulk:cancel")]]
+    )
+
+
+async def start(
+    services,
+    batch_id: str,
+    bot,
+) -> None:
+    """Schedule a batch, replacing any stale task for the same id."""
+    previous = RUNNING.pop(batch_id, None)
+    if previous is not None and not previous.done():
+        previous.cancel()
+    CANCELLED.discard(batch_id)
+    RUNNING[batch_id] = asyncio.create_task(_run(services, batch_id, bot))
+
+
+async def cancel(batch_id: str) -> None:
+    CANCELLED.add(batch_id)
+
+
+async def resume_all(services, bot) -> int:
+    """Re-arm everything a restart interrupted."""
+    settings: Settings = services.settings
+    repo: PeradoxRepository = services.repo
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=settings.inflight_ttl)).isoformat()
+    resumed = 0
+    for batch in await repo.resumable_batches():
+        await repo.release_stale_inflight(batch["id"], cutoff)
+        logger.info("resuming batch %s (%s)", batch["id"], batch["status"])
+        await start(services, batch["id"], bot)
+        resumed += 1
+    return resumed
+
+
+async def _run(services, batch_id: str, bot) -> None:
+    settings: Settings = services.settings
+    repo: PeradoxRepository = services.repo
+
+    batch = await repo.get_batch(batch_id)
+    if batch is None or batch["status"] in {"done", "failed"}:
+        RUNNING.pop(batch_id, None)
+        return
+
+    await repo.set_batch_status(batch_id, "running")
+    pending = await repo.pending_targets(batch_id)
+    if not pending:
+        await _finish(services, batch_id, bot)
+        return
+
+    geo = GeoProfile(
+        region=batch["geo"],
+        proxy_cc=batch["geo"].lower(),
+        accept_lang="en-US,en;q=0.9",
+        locale=batch["locale"] or "en_US",
+    )
+    from peradox.engine.geo import geo_for_region
+
+    geo = geo_for_region(batch["geo"])
+    if batch["locale"]:
+        geo = GeoProfile(geo.region, geo.proxy_cc, geo.accept_lang, batch["locale"])
+
+    try:
+        gateway = parse_gateway(await repo.resolve_proxy(batch["user_id"], settings.playwright_proxy))
+    except Exception:  # noqa: BLE001
+        gateway = None
+
+    pool = ProxyPool(
+        gateway,
+        geo,
+        settings.pool_size,
+        settings.rate_per_slot,
+        settings.direct_concurrency,
+    )
+    trigger = Trigger(settings.http_timeout)
+
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    for row in pending:
+        queue.put_nowait(row)
+
+    stats = {value: 0 for value in STATE_KEYS.values()}
+    done = 0
+    stopped = False
+    lock = asyncio.Lock()
+
+    progress = asyncio.create_task(
+        _progress(repo, bot, batch, pool, lambda: done, stats, lock)
+    )
+
+    async def worker() -> None:
+        nonlocal done, stopped
+        while True:
+            async with lock:
+                if stopped or batch_id in CANCELLED:
+                    stopped = True
+                    return
+                try:
+                    target = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+
+            await repo.claim_target(target["id"])
+            index, session = await pool.acquire()
+            try:
+                outcome = await trigger.run(session, target["number"], geo)
+            finally:
+                pool.release(index)
+
+            if outcome.state in RETRYABLE and target["attempts"] < settings.retry_max:
+                session.rotate()
+                await asyncio.sleep(1.5 * (target["attempts"] + 1))
+                await repo.requeue_target(target["id"])
+                queue.put_nowait(target)
+                continue
+
+            if outcome.state not in TERMINAL:
+                outcome = type(outcome)(state="UNKNOWN", masked=None)
+
+            await repo.settle_target(target["id"], outcome.state, outcome.masked)
+            await repo.bump_batch_progress(batch_id, 1 if outcome.state == "OK_SMS" else 0, 1)
+
+            async with lock:
+                stats[STATE_KEYS[outcome.state]] += 1
+                done += 1
+
+            if outcome.state == "OK_SMS":
+                try:
+                    await services.subscriptions.consume(batch["user_id"], _decision)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if done >= 20 and stats["ok"] == 0 and done >= 10:
+                stopped = True
+
+    _decision = None
+    try:
+        decision = await services.subscriptions.check_quota(
+            await repo.get_user(batch["user_id"]), skip_rate=True
+        )
+        if decision.allowed:
+            _decision = decision
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        workers = [asyncio.create_task(worker()) for _ in range(pool.concurrency)]
+        await asyncio.gather(*workers)
+    finally:
+        progress.cancel()
+        RUNNING.pop(batch_id, None)
+        await _finish(services, batch_id, bot)
+
+
+async def _progress(repo, bot, batch, pool, done_fn, stats, lock) -> None:
+    settings_interval = 2.5
+    started = time.monotonic()
+    while True:
+        await asyncio.sleep(settings_interval)
+        total = batch["total"]
+        async with lock:
+            current = done_fn()
+            snapshot = dict(stats)
+        elapsed = max(time.monotonic() - started, 0.01)
+        rate = current / elapsed
+        text = (
+            f"<b>BULK RECOVERY · {batch['geo']}</b>\n"
+            f"{_bar(current, total)} {current}/{total} · {rate:.1f}/s\n"
+            f"Triggered {snapshot['ok']} · No account {snapshot['no_account']}\n"
+            f"Throttled {snapshot['throttled']} · Checkpoint {snapshot['checkpoint']}\n"
+            f"Pool {pool.concurrency} sessions"
+        )
+        if not batch["msg_id"]:
+            continue
+        try:
+            await bot.edit_message_text(
+                chat_id=batch["chat_id"],
+                message_id=batch["msg_id"],
+                text=text,
+                reply_markup=running_keyboard(),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _finish(services, batch_id: str, bot) -> None:
+    repo: PeradoxRepository = services.repo
+    batch = await repo.get_batch(batch_id)
+    if batch is None:
+        return
+
+    counts = await repo.batch_counts(batch_id)
+    rows = await repo.batch_targets(batch_id)
+    pending = counts.pop("PENDING", 0)
+    inflight = counts.pop("inflight", 0)
+    ok = counts.get("OK_SMS", 0)
+    status = "done" if pending + inflight == 0 else "paused"
+    await repo.set_batch_status(batch_id, status)
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["number", "state", "masked"])
+    for row in rows:
+        writer.writerow([row["number"], row["state"] or "pending", row["masked"] or ""])
+
+    summary = (
+        f"<b>BULK RECOVERY · {batch['geo']} · {'COMPLETE' if status == 'done' else 'PAUSED'}</b>\n"
+        f"Triggered {ok} · No account {counts.get('NO_ACCOUNT', 0)} · "
+        f"Checkpoint {counts.get('CHECKPOINT', 0)}\n"
+        f"Throttled {counts.get('RATE_LIMITED', 0)} · "
+        f"Proxy fails {counts.get('PROXY_FAIL', 0)} · Unknown {counts.get('UNKNOWN', 0)}"
+    )
+    if pending or inflight:
+        summary += f"\n⚠️ {pending + inflight} still queued — send /bulksend to resume."
+
+    try:
+        await bot.edit_message_text(
+            chat_id=batch["chat_id"],
+            message_id=batch["msg_id"],
+            text=summary,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🚀 New Bulk", callback_data="bulk:new")]]
+            ),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        await bot.send_document(
+            chat_id=batch["chat_id"],
+            document=io.BytesIO(buffer.getvalue().encode()),
+            filename=f"{batch_id}.csv",
+            caption=f"{ok}/{batch['total']} triggered",
+        )
+    except Exception:  # noqa: BLE001
+        pass

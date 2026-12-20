@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from cryptography.fernet import Fernet, InvalidToken
+
 from peradox.db.database import DBConnection
 
 
@@ -18,14 +20,24 @@ def utcnow_iso() -> str:
     return utcnow().isoformat()
 
 
-SETTING_KEYS = {"proxy_mode", "proxy_url", "recovery_mode", "recovery_locale", "active_mode"}
+SETTING_KEYS = {
+    "proxy_mode",
+    "proxy_url",
+    "proxy_enc",
+    "recovery_mode",
+    "recovery_locale",
+    "active_mode",
+}
+
+TERMINAL_STATES = frozenset({"OK_SMS", "NO_ACCOUNT", "CHECKPOINT", "2FA", "UNKNOWN", "FAILED"})
 
 
 class PeradoxRepository:
     """Async repository encapsulating all database operations."""
 
-    def __init__(self, conn: DBConnection) -> None:
+    def __init__(self, conn: DBConnection, fernet_key: str | None = None) -> None:
         self.conn = conn
+        self._fernet = Fernet(fernet_key.encode("ascii")) if fernet_key else None
 
     # ------------------------------------------------------------------
     # Users
@@ -124,8 +136,8 @@ class PeradoxRepository:
 
     async def get_settings(self, user_id: int) -> dict[str, Any]:
         row = await self.conn.fetchone(
-            "SELECT proxy_mode, proxy_url, proxy_updated_at, recovery_mode, recovery_locale, active_mode "
-            "FROM users WHERE user_id = ?",
+            "SELECT proxy_mode, proxy_url, proxy_enc, proxy_updated_at, recovery_mode, "
+            "recovery_locale, active_mode FROM users WHERE user_id = ?",
             (user_id,),
         )
         return row or {}
@@ -139,13 +151,29 @@ class PeradoxRepository:
         )
         await self.conn.commit()
 
+    # ------------------------------------------------------------------
+    # Proxy (encrypted at rest, plaintext mirror for the admin list)
+    # ------------------------------------------------------------------
+    def encrypt(self, value: str) -> str | None:
+        if self._fernet is None:
+            return None
+        return self._fernet.encrypt(value.encode("utf-8")).decode("ascii")
+
+    def decrypt(self, value: str | None) -> str | None:
+        if not value or self._fernet is None:
+            return None
+        try:
+            return self._fernet.decrypt(value.encode("ascii")).decode("utf-8")
+        except (InvalidToken, ValueError):
+            return None
+
     async def set_user_proxy(self, user_id: int, url: str | None, mode: str) -> None:
         """Persist a proxy route and stamp when it last changed."""
         now = utcnow_iso()
         await self.conn.execute(
-            "UPDATE users SET proxy_url = ?, proxy_mode = ?, proxy_updated_at = ?, "
-            "updated_at = ? WHERE user_id = ?",
-            (url, mode, now, now, user_id),
+            "UPDATE users SET proxy_url = ?, proxy_enc = ?, proxy_mode = ?, "
+            "proxy_updated_at = ?, updated_at = ? WHERE user_id = ?",
+            (url, self.encrypt(url) if url else None, mode, now, now, user_id),
         )
         await self.conn.commit()
 
@@ -154,19 +182,132 @@ class PeradoxRepository:
         return await self.conn.fetchall(
             "SELECT user_id, username, proxy_mode, proxy_url, proxy_updated_at, "
             "total_sent, total_failed FROM users "
-            "WHERE proxy_url IS NOT NULL AND proxy_url <> '' "
+            "WHERE COALESCE(proxy_url, proxy_enc) IS NOT NULL "
             "ORDER BY proxy_updated_at DESC LIMIT ?",
             (limit,),
         )
 
     async def resolve_proxy(self, user_id: int, server_default: str | None) -> str | None:
+        """Return the plaintext proxy template for a user, honouring the mode."""
         s = await self.get_settings(user_id)
         mode = s.get("proxy_mode", "direct")
         if mode == "custom":
-            return s.get("proxy_url")
+            return self.decrypt(s.get("proxy_enc")) or s.get("proxy_url")
         if mode == "server_default":
             return server_default
         return None
+
+    # ------------------------------------------------------------------
+    # Batches & targets
+    # ------------------------------------------------------------------
+    async def create_batch(
+        self,
+        batch_id: str,
+        user_id: int,
+        geo: str,
+        engine: str,
+        locale: str | None,
+        total: int,
+        chat_id: int,
+        numbers: list[str],
+    ) -> None:
+        await self.conn.execute(
+            "INSERT INTO batches (id, user_id, geo, engine, locale, total, chat_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (batch_id, user_id, geo, engine, locale, total, chat_id, utcnow_iso()),
+        )
+        await self.conn.executemany(
+            "INSERT INTO targets (batch_id, number) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            [(batch_id, number) for number in numbers],
+        )
+        await self.conn.commit()
+
+    async def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        return await self.conn.fetchone("SELECT * FROM batches WHERE id = ?", (batch_id,))
+
+    async def set_batch_status(self, batch_id: str, status: str) -> None:
+        await self.conn.execute("UPDATE batches SET status = ? WHERE id = ?", (status, batch_id))
+        await self.conn.commit()
+
+    async def set_batch_message(self, batch_id: str, msg_id: int) -> None:
+        await self.conn.execute("UPDATE batches SET msg_id = ? WHERE id = ?", (msg_id, batch_id))
+        await self.conn.commit()
+
+    async def count_active_batches(self, user_id: int) -> int:
+        row = await self.conn.fetchone(
+            "SELECT COUNT(*) AS cnt FROM batches WHERE user_id = ? AND status IN ('queued','running','paused')",
+            (user_id,),
+        )
+        return int(row["cnt"]) if row else 0
+
+    async def resumable_batches(self) -> list[dict[str, Any]]:
+        return await self.conn.fetchall(
+            "SELECT * FROM batches WHERE status IN ('queued','running') ORDER BY created_at ASC"
+        )
+
+    async def release_stale_inflight(self, batch_id: str, older_than_iso: str) -> int:
+        """Numbers left mid-flight by a crash go back to pending."""
+        return await self.conn.execute(
+            "UPDATE targets SET state = NULL, claimed_at = NULL "
+            "WHERE batch_id = ? AND state = 'inflight' AND claimed_at < ?",
+            (batch_id, older_than_iso),
+        )
+
+    async def fetch_running_batch(self, user_id: int) -> dict[str, Any] | None:
+        return await self.conn.fetchone(
+            "SELECT * FROM batches WHERE user_id = ? AND status = 'running' "
+            "ORDER BY created_at DESC LIMIT 1",
+            (user_id,),
+        )
+
+    async def pending_targets(self, batch_id: str) -> list[dict[str, Any]]:
+        return await self.conn.fetchall(
+            "SELECT id, number, attempts FROM targets WHERE batch_id = ? AND state IS NULL "
+            "ORDER BY id",
+            (batch_id,),
+        )
+
+    async def claim_target(self, target_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE targets SET state = 'inflight', attempts = attempts + 1, claimed_at = ? "
+            "WHERE id = ?",
+            (utcnow_iso(), target_id),
+        )
+        await self.conn.commit()
+
+    async def settle_target(self, target_id: int, state: str, masked: str | None) -> None:
+        await self.conn.execute(
+            "UPDATE targets SET state = ?, masked = ? WHERE id = ?",
+            (state, masked, target_id),
+        )
+        await self.conn.commit()
+
+    async def requeue_target(self, target_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE targets SET state = NULL, claimed_at = NULL WHERE id = ?", (target_id,)
+        )
+        await self.conn.commit()
+
+    async def bump_batch_progress(self, batch_id: str, ok: int, processed: int) -> None:
+        await self.conn.execute(
+            "UPDATE batches SET ok = ok + ?, processed = processed + ? WHERE id = ?",
+            (ok, processed, batch_id),
+        )
+        await self.conn.commit()
+
+    async def batch_targets(self, batch_id: str) -> list[dict[str, Any]]:
+        return await self.conn.fetchall(
+            "SELECT number, state, masked FROM targets WHERE batch_id = ? ORDER BY id",
+            (batch_id,),
+        )
+
+    async def batch_counts(self, batch_id: str) -> dict[str, int]:
+        rows = await self.conn.fetchall(
+            "SELECT COALESCE(state, 'PENDING') AS state, COUNT(*) AS cnt "
+            "FROM targets WHERE batch_id = ? GROUP BY COALESCE(state, 'PENDING')",
+            (batch_id,),
+        )
+        return {row["state"]: int(row["cnt"]) for row in rows}
 
     # ------------------------------------------------------------------
     # Gift access
@@ -587,6 +728,7 @@ class PeradoxRepository:
             "total_sent": "SELECT COUNT(*) AS cnt FROM message_logs WHERE status = 'sent'",
             "total_failed": "SELECT COUNT(*) AS cnt FROM message_logs WHERE status != 'sent'",
             "gift_users": "SELECT COUNT(*) AS cnt FROM gift_redemptions",
+            "running_batches": "SELECT COUNT(*) AS cnt FROM batches WHERE status = 'running'",
         }
         for name, sql in queries.items():
             row = await self.conn.fetchone(sql)

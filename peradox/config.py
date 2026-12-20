@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 from dataclasses import dataclass
@@ -36,6 +37,12 @@ def _parse_bool(raw: str | None, default: bool = True) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _derive_fernet_key(bot_token: str) -> str:
+    """Stable urlsafe-base64 Fernet key derived from the bot token."""
+    digest = hashlib.sha256(f"peradox-proxy::{bot_token}".encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii")
+
+
 @dataclass(frozen=True)
 class Plan:
     """A sellable subscription tier."""
@@ -62,6 +69,8 @@ PLANS: tuple[Plan, ...] = (
 PLANS_BY_CODE: dict[str, Plan] = {plan.code: plan for plan in PLANS}
 
 DEFAULT_PLAN_CODE = "7d"
+
+BULK_ENGINES = frozenset({"http", "playwright"})
 
 
 @dataclass(frozen=True)
@@ -91,12 +100,23 @@ class Settings:
     custom_sms_webhook_token: str
     require_opt_in: bool
     rate_limit_per_minute: int
+    fernet_key: str
+    bulk_engine: str
+    pool_size: int
+    rate_per_slot: int
+    retry_max: int
+    progress_ms: int
+    max_active_per_user: int
+    direct_concurrency: int
+    bulk_geo: str
+    http_timeout: float
+    inflight_ttl: int
     playwright_proxy: str = ""
     admin_contact_2: str = "@SOAIBISLAM07"
     default_locale: str = "en_US"
     default_locale_mode: str = "normal"
     default_transport: str = "mbasic"
-    bulk_max_rows: int = 5000
+    bulk_max_rows: int = 3000
     bulk_max_bytes: int = 2097152
     bulk_concurrency: int = 30
     context_reuse: int = 100
@@ -127,6 +147,12 @@ class Settings:
         if not webhook_secret and bot_token:
             webhook_secret = hashlib.sha256(bot_token.encode("utf-8")).hexdigest()[:32]
 
+        engine = os.getenv("BULK_ENGINE", "http").strip().lower()
+        if engine not in BULK_ENGINES:
+            engine = "http"
+
+        fernet_key = os.getenv("FERNET_KEY", "").strip() or _derive_fernet_key(bot_token)
+
         return cls(
             bot_token=bot_token,
             bot_name=os.getenv("BOT_NAME", "Peradox").strip() or "Peradox",
@@ -154,13 +180,24 @@ class Settings:
             custom_sms_webhook_token=os.getenv("CUSTOM_SMS_WEBHOOK_TOKEN", "").strip(),
             require_opt_in=_parse_bool(os.getenv("REQUIRE_OPT_IN"), default=True),
             rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "600"))),
+            fernet_key=fernet_key,
+            bulk_engine=engine,
+            pool_size=max(1, min(1000, int(os.getenv("POOL_SIZE", "250")))),
+            rate_per_slot=max(1, min(120, int(os.getenv("RATE_PER_SLOT", "8")))),
+            retry_max=max(0, min(5, int(os.getenv("RETRY_MAX", "1")))),
+            progress_ms=max(1000, int(os.getenv("PROGRESS_MS", "2500"))),
+            max_active_per_user=max(1, int(os.getenv("MAX_ACTIVE_PER_USER", "1"))),
+            direct_concurrency=max(1, min(20, int(os.getenv("DIRECT_CONCURRENCY", "8")))),
+            bulk_geo=os.getenv("BULK_GEO", "").strip().upper(),
+            http_timeout=max(5.0, float(os.getenv("HTTP_TIMEOUT", "15"))),
+            inflight_ttl=max(60, int(os.getenv("INFLIGHT_TTL", "300"))),
             playwright_proxy=os.getenv("PLAYWRIGHT_PROXY", "").strip(),
             playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "60"))),
             playwright_goto_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_GOTO_TIMEOUT", "40"))),
             default_locale=os.getenv("DEFAULT_LOCALE", "en_US").strip() or "en_US",
             default_locale_mode=os.getenv("DEFAULT_LOCALE_MODE", "normal").strip(),
             default_transport=os.getenv("DEFAULT_TRANSPORT", "mbasic").strip(),
-            bulk_max_rows=max(1, int(os.getenv("BULK_MAX_ROWS", "5000"))),
+            bulk_max_rows=max(1, int(os.getenv("BULK_MAX_ROWS", "3000"))),
             bulk_max_bytes=max(1024, int(os.getenv("BULK_MAX_BYTES", "2097152"))),
             bulk_concurrency=max(1, min(60, int(os.getenv("BULK_CONCURRENCY", "30")))),
             context_reuse=max(1, int(os.getenv("PLAYWRIGHT_CONTEXT_REUSE", "100"))),

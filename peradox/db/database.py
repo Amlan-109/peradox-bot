@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
     is_banned INTEGER NOT NULL DEFAULT 0,
     proxy_mode TEXT NOT NULL DEFAULT 'direct',
     proxy_url TEXT,
+    proxy_enc TEXT,
     proxy_updated_at TEXT,
     recovery_mode TEXT NOT NULL DEFAULT 'normal',
     recovery_locale TEXT,
@@ -116,6 +117,35 @@ CREATE TABLE IF NOT EXISTS payment_requests (
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS batches (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    geo TEXT NOT NULL,
+    engine TEXT NOT NULL DEFAULT 'http',
+    locale TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    total INTEGER NOT NULL,
+    processed INTEGER NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 0,
+    quota_consumed INTEGER NOT NULL DEFAULT 0,
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL,
+    number TEXT NOT NULL,
+    state TEXT,
+    masked TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    claimed_at TEXT,
+    UNIQUE (batch_id, number),
+    FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_contacts_owner_phone
     ON contacts(owner_user_id, phone_e164);
 
@@ -127,6 +157,12 @@ CREATE INDEX IF NOT EXISTS idx_logs_batch
 
 CREATE INDEX IF NOT EXISTS idx_otp_user_recipient
     ON otp_challenges(user_id, recipient, status);
+
+CREATE INDEX IF NOT EXISTS idx_batches_user_status
+    ON batches(user_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_targets_pending
+    ON targets(batch_id) WHERE state IS NULL;
 """
 
 
@@ -147,6 +183,7 @@ POSTGRES_SCHEMA_STATEMENTS = [
         is_banned INTEGER NOT NULL DEFAULT 0,
         proxy_mode TEXT NOT NULL DEFAULT 'direct',
         proxy_url TEXT,
+        proxy_enc TEXT,
         proxy_updated_at TEXT,
         recovery_mode TEXT NOT NULL DEFAULT 'normal',
         recovery_locale TEXT,
@@ -237,10 +274,41 @@ POSTGRES_SCHEMA_STATEMENTS = [
         created_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS batches (
+        id TEXT PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        geo TEXT NOT NULL,
+        engine TEXT NOT NULL DEFAULT 'http',
+        locale TEXT,
+        status TEXT NOT NULL DEFAULT 'queued',
+        total INTEGER NOT NULL,
+        processed INTEGER NOT NULL DEFAULT 0,
+        ok INTEGER NOT NULL DEFAULT 0,
+        quota_consumed INTEGER NOT NULL DEFAULT 0,
+        chat_id BIGINT NOT NULL,
+        msg_id BIGINT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS targets (
+        id BIGSERIAL PRIMARY KEY,
+        batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+        number TEXT NOT NULL,
+        state TEXT,
+        masked TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        claimed_at TEXT,
+        UNIQUE (batch_id, number)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_contacts_owner_phone ON contacts(owner_user_id, phone_e164)",
     "CREATE INDEX IF NOT EXISTS idx_logs_user_created ON message_logs(user_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_logs_batch ON message_logs(batch_id)",
     "CREATE INDEX IF NOT EXISTS idx_otp_user_recipient ON otp_challenges(user_id, recipient, status)",
+    "CREATE INDEX IF NOT EXISTS idx_batches_user_status ON batches(user_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_targets_pending ON targets(batch_id) WHERE state IS NULL",
 ]
 
 
@@ -252,6 +320,7 @@ def _translate_placeholders(sql: str) -> str:
 SETTING_COLUMNS = [
     ("proxy_mode", "TEXT NOT NULL DEFAULT 'direct'"),
     ("proxy_url", "TEXT"),
+    ("proxy_enc", "TEXT"),
     ("proxy_updated_at", "TEXT"),
     ("recovery_mode", "TEXT NOT NULL DEFAULT 'normal'"),
     ("recovery_locale", "TEXT"),
@@ -305,6 +374,23 @@ class DBConnection:
                 cur = await self.raw_conn.execute(_translate_placeholders(sql), tuple(params))
                 return int(cur.rowcount or 0)
             cur = await self.raw_conn.execute(sql, tuple(params))
+            return int(cur.rowcount or 0)
+
+        return await self._run(_op)
+
+    async def executemany(self, sql: str, seq: Sequence[Sequence[Any]]) -> int:
+        """Bulk insert. SQLite uses executemany; Postgres batches through execute."""
+        rows = [tuple(r) for r in seq]
+        if not rows:
+            return 0
+
+        async def _op() -> int:
+            if self.backend == "postgres":
+                pg_sql = _translate_placeholders(sql)
+                async with self.raw_conn.cursor() as cur:
+                    await cur.executemany(pg_sql, rows)
+                    return int(cur.rowcount or 0)
+            cur = await self.raw_conn.executemany(sql, rows)
             return int(cur.rowcount or 0)
 
         return await self._run(_op)

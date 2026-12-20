@@ -16,6 +16,7 @@ from telegram.ext import (
 from peradox.config import Settings
 from peradox.db.database import Database
 from peradox.db.repository import PeradoxRepository
+from peradox.engine import batch as engine_batch
 from peradox.handlers import account, admin, bulk, common, messaging
 from peradox.handlers import settings as settings_handlers
 from peradox.handlers.context import AppServices
@@ -33,7 +34,7 @@ USER_COMMANDS = [
     BotCommand("start", "Start or restart Peradox"),
     BotCommand("menu", "Show the main menu / restore buttons"),
     BotCommand("send", "Send a single authorized SMS"),
-    BotCommand("bulksend", "Bulk SMS to opted-in contacts"),
+    BotCommand("bulksend", "Bulk recovery run"),
     BotCommand("otp", "2FA OTP issuance & verification"),
     BotCommand("contacts", "Manage opt-in consent & STOP list"),
     BotCommand("files", "Download delivery & contact CSVs"),
@@ -48,13 +49,13 @@ USER_COMMANDS = [
 
 
 async def post_init(application: Application) -> None:
-    """Initialize database connection, services, and Telegram menu commands."""
+    """Initialize database, services, resume interrupted batches, set commands."""
     settings: Settings = application.bot_data["settings"]
     settings.ensure_directories()
 
     db = Database(settings.database_path, database_url=settings.database_url)
     conn = await db.connect()
-    repo = PeradoxRepository(conn)
+    repo = PeradoxRepository(conn, fernet_key=settings.fernet_key)
     subscriptions = SubscriptionService(repo, settings)
     msg_service = MessagingService(repo, settings)
     otp_service = OtpService(repo, msg_service)
@@ -68,18 +69,23 @@ async def post_init(application: Application) -> None:
         otp=otp_service,
     )
     await application.bot.set_my_commands(USER_COMMANDS)
+
+    resumed = await engine_batch.resume_all(application.bot_data["services"], application.bot)
     logger.info(
-        "%s initialized (db=%s, provider=%s, admin=%s, gift=%s)",
+        "%s initialized (db=%s, provider=%s, engine=%s, resumed=%s, admin=%s)",
         settings.bot_name,
         db.backend_name,
         settings.sms_provider,
+        settings.bulk_engine,
+        resumed,
         settings.admin_contact,
-        settings.gift_key_code,
     )
 
 
 async def post_shutdown(application: Application) -> None:
-    """Close the browser and SQLite on shutdown."""
+    """Stop running batches, close the browser, close the database."""
+    for batch_id, task in list(engine_batch.RUNNING.items()):
+        task.cancel()
     services = application.bot_data.get("services")
     if isinstance(services, AppServices):
         closer = getattr(services.messaging.provider, "shutdown", None)
@@ -117,7 +123,6 @@ def build_application(settings: Settings) -> Application:
     )
     app.bot_data["settings"] = settings
 
-    # User command
     app.add_handler(CommandHandler("proxy", messaging.proxy_cmd))
     app.add_handler(CommandHandler("start", common.start_cmd))
     app.add_handler(CommandHandler("menu", messaging.menu_cmd))
@@ -132,7 +137,6 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CommandHandler("otp", messaging.otp_cmd))
     app.add_handler(CommandHandler("contacts", messaging.contacts_cmd))
 
-    # Admin commands (@amlan110 / ADMIN_IDS)
     app.add_handler(CommandHandler("admin", admin.admin_cmd))
     app.add_handler(CommandHandler("genkey", admin.genkey_cmd))
     app.add_handler(CommandHandler("giftkey", admin.giftkey_cmd))
@@ -149,7 +153,6 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CommandHandler("stats", admin.global_stats_cmd))
     app.add_handler(CommandHandler("exportusers", admin.export_users_cmd))
 
-    # Inline callback queries
     app.add_handler(CallbackQueryHandler(common.gate_verify_callback, pattern=r"^gate:verify$"))
     app.add_handler(CallbackQueryHandler(common.pref_callback, pattern=r"^pref:"))
     app.add_handler(CallbackQueryHandler(common.help_callback, pattern=r"^help:"))
@@ -162,7 +165,6 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CallbackQueryHandler(settings_handlers.language_callback, pattern=r"^lang:"))
     app.add_handler(CallbackQueryHandler(bulk.bulk_callback, pattern=r"^bulk:"))
 
-    # Document & text message handlers
     app.add_handler(MessageHandler(filters.Document.ALL, messaging.handle_bulk_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, messaging.route_text_input))
     app.add_error_handler(on_error)
@@ -170,7 +172,7 @@ def build_application(settings: Settings) -> Application:
 
 
 def main() -> None:
-    """CLI entrypoint (uses Webhooks on Render/cloud when WEBHOOK_URL is set, else polling)."""
+    """CLI entrypoint (webhooks on Render/cloud when WEBHOOK_URL is set, else polling)."""
     settings = Settings.from_env()
     app = build_application(settings)
 

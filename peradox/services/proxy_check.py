@@ -1,34 +1,94 @@
-"""Strict proxy parsing and live egress probe."""
+"""Proxy parsing (static IP or sticky gateway) and live egress probes."""
+
 from __future__ import annotations
+
+import asyncio
 import logging
 import re
+import secrets
+from dataclasses import dataclass
 from urllib.parse import quote
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
-_PROXY_RE = re.compile(
-    r"^(?P<host>[A-Za-z0-9.\-]+):(?P<port>\d{1,5})(?::(?P<user>[^:\s]+):(?P<pw>[^:\s]+))?$"
+_FORM = re.compile(
+    r"^(?:(?P<user>[^:@\s]+):(?P<pw>[^@\s]*)@)?"
+    r"(?P<host>[A-Za-z0-9.\-]+):(?P<port>\d{1,5})$"
 )
+_CRED_FORM = re.compile(r"^(?P<host>[A-Za-z0-9.\-]+):(?P<port>\d{1,5}):(?P<user>[^:\s]+):(?P<pw>[^:\s]*)$")
+
+SID_TOKEN = "{sid}"
+CC_TOKEN = "{cc}"
 
 
 class ProxyFormatError(ValueError):
     pass
 
 
-def parse_proxy(raw: str | None) -> dict | None:
+@dataclass(frozen=True)
+class Gateway:
+    """A proxy template. Sticky when the username carries a {sid} placeholder."""
+
+    host: str
+    port: int
+    user: str
+    password: str
+
+    @property
+    def sticky(self) -> bool:
+        return SID_TOKEN in self.user or SID_TOKEN in self.password
+
+    @property
+    def country_aware(self) -> bool:
+        return CC_TOKEN in self.user or CC_TOKEN in self.password
+
+    def url(self, sid: str = "", geo=None) -> str:
+        user, password = self.user, self.password
+        if sid:
+            user = user.replace(SID_TOKEN, sid)
+            password = password.replace(SID_TOKEN, sid)
+        if geo is not None:
+            user = user.replace(CC_TOKEN, geo.proxy_cc)
+            password = password.replace(CC_TOKEN, geo.proxy_cc)
+        user = user.replace(SID_TOKEN, "").replace(CC_TOKEN, "")
+        cred = f"{quote(user, safe='')}:{quote(password, safe='')}@"
+        return f"http://{cred}{self.host}:{self.port}"
+
+
+def parse_gateway(raw: str | None) -> Gateway | None:
+    """Strict parse. Raises ProxyFormatError with a usable message."""
     if not raw:
         return None
-    m = _PROXY_RE.match(raw.strip())
-    if not m:
-        raise ProxyFormatError("Send proxy in format: host:port:username:password or host:port")
-    port = int(m["port"])
+    text = raw.strip()
+    match = _CRED_FORM.match(text) or _FORM.match(text)
+    if not match:
+        raise ProxyFormatError(
+            "Send proxy as host:port:user:pass, or user:pass@host:port. "
+            "Use {sid} in the username for sticky sessions, e.g. "
+            "gw.provider.com:8000:acct-country-{cc}-session-{sid}:pass"
+        )
+    port = int(match["port"])
     if not 1 <= port <= 65535:
         raise ProxyFormatError("Port must be between 1 and 65535.")
-    cfg = {"server": f"http://{m['host']}:{port}"}
-    if m["user"]:
-        cfg["username"], cfg["password"] = m["user"], m["pw"]
+    return Gateway(
+        host=match["host"],
+        port=port,
+        user=match["user"] or "",
+        password=match["pw"] or "",
+    )
+
+
+# Back-compat: Playwright needs a server/username/password dict.
+def parse_proxy(raw: str | None) -> dict | None:
+    gateway = parse_gateway(raw)
+    if gateway is None:
+        return None
+    cfg = {"server": f"http://{gateway.host}:{gateway.port}"}
+    if gateway.user:
+        cfg["username"] = gateway.user.replace(SID_TOKEN, secrets.token_hex(4)).replace(CC_TOKEN, "")
+        cfg["password"] = gateway.password.replace(SID_TOKEN, secrets.token_hex(4)).replace(CC_TOKEN, "")
     return cfg
 
 
@@ -44,28 +104,92 @@ def proxy_url(cfg: dict | None) -> str | None:
     return cfg["server"].replace("http://", f"http://{cred}", 1)
 
 
+async def _egress_ip(url: str | None) -> str | None:
+    try:
+        async with httpx.AsyncClient(proxy=url, timeout=20.0) as client:
+            response = await client.get("https://api.ipify.org?format=json")
+            response.raise_for_status()
+            return response.json()["ip"]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("proxy probe failed: %s", exc)
+        return None
+
+
 async def probe_egress_ip(raw: str) -> str | None:
     """Return the egress IP observed through this proxy, or None on any failure."""
     try:
-        cfg = parse_proxy(raw)
+        gateway = parse_gateway(raw)
     except ProxyFormatError:
         return None
-    if cfg is None:
+    if gateway is None:
         return None
+    return await _egress_ip(gateway.url("probe" if gateway.sticky else "", _NeutralCC))
+
+
+class _NeutralCC:
+    proxy_cc = ""
+
+
+async def probe_gateway(raw: str) -> dict:
+    """Full pre-flight: reachability, stickiness, and 429 tolerance.
+
+    Returns {"ok", "reason", "sticky", "egress", "capacity"}.
+    """
     try:
-        async with httpx.AsyncClient(proxy=proxy_url(cfg), timeout=20.0) as c:
-            r = await c.get("https://api.ipify.org?format=json")
-            r.raise_for_status()
-            return r.json()["ip"]
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("proxy probe failed for %s: %s", raw, exc)
-        return None
+        gateway = parse_gateway(raw)
+    except ProxyFormatError as exc:
+        return {"ok": False, "reason": str(exc), "sticky": False, "egress": None, "capacity": 0}
+    if gateway is None:
+        return {"ok": True, "reason": "direct", "sticky": False, "egress": None, "capacity": 8}
+
+    first = await _egress_ip(gateway.url("probe" if gateway.sticky else "", _NeutralCC))
+    if first is None:
+        return {"ok": False, "reason": "proxy did not answer", "sticky": False, "egress": None, "capacity": 0}
+
+    # Does a second request leave from the same place?
+    second = await _egress_ip(gateway.url("probe" if gateway.sticky else "", _NeutralCC))
+    sticky = bool(second) and second == first
+    if not gateway.sticky and not sticky:
+        return {
+            "ok": False,
+            "reason": "gateway rotates per request and has no {sid} placeholder",
+            "sticky": False,
+            "egress": first,
+            "capacity": 1,
+        }
+
+    # How many parallel sockets does one IP survive?
+    capacity = 0
+    for width in (16, 8, 4, 2, 1):
+        codes = await _burst(gateway, width)
+        if codes.count(200) >= width - 1:
+            capacity = width
+            break
+    return {
+        "ok": capacity > 0,
+        "reason": "ok" if capacity else "throttled on every parallel probe",
+        "sticky": sticky,
+        "egress": first,
+        "capacity": capacity,
+    }
+
+
+async def _burst(gateway: Gateway, width: int) -> list[int]:
+    url = gateway.url("burst" if gateway.sticky else "", _NeutralCC)
+
+    async def one() -> int:
+        try:
+            async with httpx.AsyncClient(proxy=url, timeout=20.0) as client:
+                response = await client.get(
+                    "https://m.facebook.com/login/identify/?ctx=recover",
+                    follow_redirects=False,
+                )
+                return response.status_code
+        except Exception:  # noqa: BLE001
+            return 0
+
+    return list(await asyncio.gather(*[one() for _ in range(width)]))
 
 
 async def direct_egress_ip() -> str | None:
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as c:
-            r = await c.get("https://api.ipify.org?format=json")
-            return r.json()["ip"]
-    except Exception:  # noqa: BLE001
-        return None
+    return await _egress_ip(None)
