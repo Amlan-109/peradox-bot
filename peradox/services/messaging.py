@@ -16,7 +16,7 @@ from peradox.config import Settings
 from peradox.db.repository import PeradoxRepository, utcnow
 from peradox.locales import bcp47, resolve_locale
 from peradox.services.proxy_check import ProxyFormatError, parse_proxy
-from peradox.transports import DEFAULT_TRANSPORT, TRANSPORT_ORDER, TRANSPORTS
+from peradox.transports import DEFAULT_TRANSPORT, TRANSPORTS
 
 E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 
@@ -38,8 +38,6 @@ class DeliveryResult:
     recipient: str
     message_id: str | None = None
     error: str | None = None
-    locale: str | None = None
-    transport: str | None = None
 
 
 class MessagingProvider(Protocol):
@@ -55,8 +53,7 @@ class MessagingProvider(Protocol):
         proxy: str | None = None,
         locale: str | None = None,
         locale_mode: str = "normal",
-        transport: str = "fb_official",
-        fallback: bool = True,
+        transport: str = DEFAULT_TRANSPORT,
     ) -> DeliveryResult:
         ...
 
@@ -74,8 +71,7 @@ class SandboxMessagingProvider:
         proxy: str | None = None,
         locale: str | None = None,
         locale_mode: str = "normal",
-        transport: str = "fb_official",
-        fallback: bool = True,
+        transport: str = DEFAULT_TRANSPORT,
     ) -> DeliveryResult:
         msg_id = f"SBX-{secrets.token_hex(6).upper()}"
         return DeliveryResult(
@@ -104,8 +100,7 @@ class TwilioMessagingProvider:
         proxy: str | None = None,
         locale: str | None = None,
         locale_mode: str = "normal",
-        transport: str = "fb_official",
-        fallback: bool = True,
+        transport: str = DEFAULT_TRANSPORT,
     ) -> DeliveryResult:
         if not (self.account_sid and self.auth_token and self.from_number):
             return DeliveryResult(
@@ -169,8 +164,7 @@ class WebhookMessagingProvider:
         proxy: str | None = None,
         locale: str | None = None,
         locale_mode: str = "normal",
-        transport: str = "fb_official",
-        fallback: bool = True,
+        transport: str = DEFAULT_TRANSPORT,
     ) -> DeliveryResult:
         if not self.webhook_url:
             return DeliveryResult(
@@ -227,24 +221,9 @@ _LAUNCH_ARGS = [
     "--js-flags=--max-old-space-size=256",
 ]
 
-_RECOVERY_URL = TRANSPORTS["mbasic"][0]
-
-_SMS_HINTS = ("sent a code", "we sent", "enter the code", "code sent", "confirmation code")
-_CHOOSER_SEL = (
-    "xpath=//label[contains(., 'SMS')] | //input[@value='sms'] "
-    "| //*[@aria-label[contains(., 'SMS')]]"
-)
-_SUBMIT_SELECTORS = (
-    "form button[type='submit']",
-    "form [role='button']",
-    "input[type='submit']",
-    "xpath=//button[contains(., 'Continue')]",
-    "xpath=//div[@role='button'][contains(., 'Continue')]",
-)
-
 
 class _BrowserManager:
-    """One long-lived Chromium shared across all sends."""
+    """One long-lived Chromium for the CHECKPOINT sidecar."""
 
     def __init__(self) -> None:
         self._pw = None
@@ -271,106 +250,32 @@ class _BrowserManager:
             self._pw = None
 
 
-async def _wait_advance(page, before: str, timeout_ms: int = 20_000) -> bool:
-    """Wait for the URL to move away from `before`."""
-    try:
-        await page.wait_for_url(lambda url: url != before, timeout=timeout_ms)
-        return True
-    except Exception:  # noqa: BLE001
-        return page.url != before
-
-
-async def _submit(page) -> bool:
-    """Click the form's submit control. Returns True if a click landed."""
-    for selector in _SUBMIT_SELECTORS:
-        try:
-            locator = page.locator(selector)
-            if await locator.count() > 0:
-                await locator.first.click(timeout=5_000)
-                return True
-        except Exception:  # noqa: BLE001
-            continue
-    return False
-
-
-async def _read_state(page) -> str:
-    """HTML plus visible text, lowercased, for keyword checks."""
-    parts: list[str] = []
-    for read in (page.content, lambda: page.inner_text("body")):
-        try:
-            parts.append(await read())
-        except Exception:  # noqa: BLE001
-            parts.append("")
-    return "\n".join(parts).lower()
-
-
-async def _trigger_facebook_sms_otp(
-    page, recipient: str, locale: str = "en_US", transport: str = "mbasic"
-) -> tuple[bool, str]:
-    """Drive Facebook's account-recovery flow far enough to fire a real SMS."""
-    base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
-    joiner = "&" if "?" in base else "?"
-    await page.goto(f"{base}{joiner}locale2={locale}", wait_until="domcontentloaded", timeout=30_000)
-
+async def _drive_recovery(page, recipient: str, locale: str, transport: str) -> tuple[bool, str]:
+    """Browser fallback: load identify, submit the number, look for the code step."""
+    host = TRANSPORTS.get(transport, TRANSPORTS["m"])
+    await page.goto(f"{host}/login/identify?ctx=recover&locale={locale}", wait_until="domcontentloaded")
+    field = page.locator("input[name='email'], input#identify_email, input[name='identify_search_text_input']").first
+    await field.wait_for(state="visible", timeout=15_000)
+    await field.fill(recipient)
+    await page.locator("input[type='submit']").first.click()
     try:
         await page.wait_for_load_state("networkidle", timeout=15_000)
     except Exception:  # noqa: BLE001
-        pass
+        await page.wait_for_load_state("domcontentloaded")
 
-    field = page.locator(selectors).first
-    try:
-        await field.wait_for(state="visible", timeout=15_000)
-    except Exception:  # noqa: BLE001
-        return False, f"{transport}: no recovery input found"
-
-    before = page.url
-    try:
-        await field.fill(recipient, timeout=10_000)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"{transport}: fill failed ({type(exc).__name__})"
-
-    await field.press("Enter")
-    advanced = await _wait_advance(page, before)
-    if not advanced and await _submit(page):
-        advanced = await _wait_advance(page, before)
-    if not advanced:
-        return False, f"{transport}: form did not submit"
-
-    try:
-        await page.wait_for_load_state("networkidle", timeout=15_000)
-    except Exception:  # noqa: BLE001
-        pass
-
-    state = await _read_state(page)
-    if "captcha" in state:
-        return False, "CAPTCHA"
-    if "no account" in state or "couldn't find" in state or "could not find" in state:
-        return False, "No Facebook account for that number"
-
-    try:
-        chooser = page.locator(_CHOOSER_SEL)
-        if await chooser.count() > 0:
-            await chooser.first.click(timeout=5_000)
-            await _submit(page)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=15_000)
-            except Exception:  # noqa: BLE001
-                pass
-            state = await _read_state(page)
-    except Exception:  # noqa: BLE001
-        pass
-
-    if "captcha" in state:
-        return False, "CAPTCHA after submit"
-    if any(hint in state for hint in _SMS_HINTS):
+    url = page.url.lower()
+    if "recover/code" in url:
         return True, ""
-    if page.url != before:
+    html = (await page.content()).lower()
+    if "captcha" in html:
+        return False, "Facebook served a CAPTCHA"
+    if "sent a code" in html or "we sent" in html:
         return True, ""
-    return False, f"{transport}: no confirmation screen"
+    return False, "SMS code not confirmed"
 
 
 class PlaywrightMessagingProvider:
-    """Local headless browser automation provider."""
+    """Browser sidecar. Only reached on CHECKPOINT."""
 
     name = "playwright"
 
@@ -389,34 +294,24 @@ class PlaywrightMessagingProvider:
         proxy: str | None = None,
         locale: str | None = None,
         locale_mode: str = "normal",
-        transport: str = "fb_official",
-        fallback: bool = True,
+        transport: str = DEFAULT_TRANSPORT,
     ) -> DeliveryResult:
-        if body.startswith("PROXY:"):
-            first_line, _, rest = body.partition("\n")
-            proxy = first_line[6:].strip() or proxy
-            body = rest
-
-        resolved_locale = resolve_locale(locale_mode, locale)
-        transport = transport if transport in TRANSPORTS else DEFAULT_TRANSPORT
-
+        resolved = resolve_locale(locale_mode, locale)
         context_args: dict = {
             "user_agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                "Mozilla/5.0 (Linux; Android 13; SM-A536B) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
             ),
-            "viewport": {"width": 1280, "height": 720},
-            "locale": bcp47(resolved_locale),
-            "extra_http_headers": {
-                "Accept-Language": f"{bcp47(resolved_locale)},{resolved_locale[:2]};q=0.9"
-            },
+            "viewport": {"width": 412, "height": 915},
+            "locale": bcp47(resolved),
+            "extra_http_headers": {"Accept-Language": bcp47(resolved)},
         }
         try:
-            proxy_cfg = parse_proxy_url(proxy or self.default_proxy)
+            cfg = parse_proxy_url(proxy or self.default_proxy)
         except ProxyFormatError as exc:
             return DeliveryResult(False, self.name, recipient, error=f"Bad proxy: {exc}")
-        if proxy_cfg:
-            context_args["proxy"] = proxy_cfg
+        if cfg:
+            context_args["proxy"] = cfg
 
         context = None
         try:
@@ -426,57 +321,20 @@ class PlaywrightMessagingProvider:
                 "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
             )
             page = await context.new_page()
-
-            last_error = "All transports failed"
-            candidates = (
-                (transport,)
-                if not fallback
-                else (transport, *(t for t in TRANSPORT_ORDER if t != transport))
-            )
-            for candidate in candidates:
-                try:
-                    ok, reason = await _trigger_facebook_sms_otp(
-                        page, recipient, resolved_locale, candidate
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    ok = False
-                    reason = f"{candidate}: {type(exc).__name__}: {str(exc)[:200]}"
-
-                if ok:
-                    return DeliveryResult(
-                        success=True,
-                        provider=self.name,
-                        recipient=recipient,
-                        message_id=f"PW-{secrets.token_hex(4).upper()}",
-                        locale=resolved_locale,
-                        transport=candidate,
-                    )
-
-                last_error = reason
-                if "CAPTCHA" in reason:
-                    break
-
-            return DeliveryResult(
-                success=False,
-                provider=self.name,
-                recipient=recipient,
-                error=last_error,
-                locale=resolved_locale,
-                transport=transport,
-            )
+            ok, reason = await _drive_recovery(page, recipient, resolved, transport)
+            if ok:
+                return DeliveryResult(
+                    success=True,
+                    provider=self.name,
+                    recipient=recipient,
+                    message_id=f"PW-{secrets.token_hex(4).upper()}",
+                )
+            return DeliveryResult(False, self.name, recipient, error=reason)
         except Exception as exc:  # noqa: BLE001
-            if context is not None:
-                try:
-                    await context.close()
-                    context = None
-                except Exception:  # noqa: BLE001
-                    pass
             await self._browsers.close()
             return DeliveryResult(
-                success=False,
-                provider=self.name,
-                recipient=recipient,
-                error=f"Playwright error: {type(exc).__name__}: {str(exc)[:200]}",
+                success=False, provider=self.name, recipient=recipient,
+                error=f"Playwright error: {str(exc)[:90]}",
             )
         finally:
             if context is not None:
@@ -489,7 +347,14 @@ class PlaywrightMessagingProvider:
 def build_provider(settings: Settings) -> MessagingProvider:
     """Instantiate the configured authorized messaging provider."""
     if settings.sms_provider == "playwright":
-        return PlaywrightMessagingProvider(getattr(settings, "playwright_proxy", None))
+        from peradox.services.fb_engine import FacebookHttpProvider
+
+        sidecar = PlaywrightMessagingProvider(settings.playwright_proxy)
+        return FacebookHttpProvider(
+            settings.playwright_proxy,
+            rpm=settings.bulk_rpm_per_ip,
+            sidecar=sidecar,
+        )
     if settings.sms_provider == "twilio":
         return TwilioMessagingProvider(
             settings.twilio_account_sid,
@@ -522,9 +387,7 @@ class MessagingService:
         contact = await self.repo.get_contact(user_id, phone_e164)
         if contact is not None and contact["consent_status"] == "opted_out":
             return False, "opted_out"
-        if self.settings.require_opt_in and (
-            contact is None or contact["consent_status"] != "opted_in"
-        ):
+        if self.settings.require_opt_in and (contact is None or contact["consent_status"] != "opted_in"):
             return False, "not_opted_in"
         return True, "ok"
 
@@ -539,8 +402,7 @@ class MessagingService:
         proxy: str | None = None,
         locale: str | None = None,
         locale_mode: str = "normal",
-        transport: str = "fb_official",
-        fallback: bool = True,
+        transport: str = DEFAULT_TRANSPORT,
     ) -> DeliveryResult:
         """Validate E.164 format and consent, send via provider, and persist audit log."""
         phone = normalize_e164(raw_recipient)
@@ -555,8 +417,6 @@ class MessagingService:
                 status="failed",
                 error_message="Invalid E.164 phone number",
                 batch_id=batch_id,
-                locale=locale,
-                transport=transport,
             )
             await self.repo.increment_user_delivery(user_id, success=False)
             return DeliveryResult(
@@ -583,8 +443,6 @@ class MessagingService:
                 status="blocked_consent",
                 error_message=err_msg,
                 batch_id=batch_id,
-                locale=locale,
-                transport=transport,
             )
             await self.repo.increment_user_delivery(user_id, success=False)
             return DeliveryResult(
@@ -603,16 +461,14 @@ class MessagingService:
                 locale=locale,
                 locale_mode=locale_mode,
                 transport=transport,
-                fallback=fallback,
             )
         except Exception as exc:  # noqa: BLE001
             result = DeliveryResult(
                 success=False,
                 provider=self.provider.name,
                 recipient=phone,
-                error=f"Provider error: {type(exc).__name__}: {str(exc)[:200]}",
+                error=f"Provider error: {type(exc).__name__}: {str(exc)[:80]}",
             )
-
         await self.repo.log_message(
             user_id=user_id,
             recipient=phone,
@@ -624,8 +480,6 @@ class MessagingService:
             provider_message_id=result.message_id,
             error_message=result.error,
             batch_id=batch_id,
-            locale=result.locale or locale,
-            transport=result.transport or transport,
         )
         await self.repo.increment_user_delivery(user_id, success=result.success)
         return result
@@ -654,10 +508,9 @@ class OtpService:
         locale_mode: str = "normal",
         transport: str = DEFAULT_TRANSPORT,
     ) -> tuple[DeliveryResult, str | None]:
-        """Generate a 6-digit OTP and send it via MessagingService.
+        """Trigger a recovery OTP and record a challenge.
 
-        Returns (DeliveryResult, sandbox_code_or_none). The raw code is only returned
-        when running in sandbox mode so local demos/tests can inspect it.
+        The raw code is only returned in sandbox mode, where the bot owns the body.
         """
         phone = normalize_e164(raw_recipient)
         if phone is None:
@@ -675,10 +528,7 @@ class OtpService:
             return res, None
 
         code = f"{secrets.randbelow(1_000_000):06d}"
-        body = (
-            f"[{self.messaging.settings.bot_name}] Your verification code is {code}. "
-            f"Valid for {ttl_minutes} min."
-        )
+        body = f"[{self.messaging.settings.bot_name}] Your verification code is {code}. Valid for {ttl_minutes} min."
         res = await self.messaging.send_authorized_message(
             user_id=user_id,
             raw_recipient=phone,
@@ -714,9 +564,7 @@ class OtpService:
             return False, "no_pending_otp"
 
         if utcnow() > datetime.fromisoformat(challenge["expires_at"]):
-            await self.repo.update_otp_attempt(
-                challenge["id"], challenge["attempts"], "expired"
-            )
+            await self.repo.update_otp_attempt(challenge["id"], challenge["attempts"], "expired")
             return False, "expired"
 
         attempts = int(challenge["attempts"]) + 1
@@ -724,9 +572,7 @@ class OtpService:
         actual = self._hash_code(user_id, phone, code.strip())
 
         if hmac.compare_digest(expected, actual):
-            await self.repo.update_otp_attempt(
-                challenge["id"], attempts, "verified", verified=True
-            )
+            await self.repo.update_otp_attempt(challenge["id"], attempts, "verified", verified=True)
             return True, "verified"
 
         new_status = "locked" if attempts >= int(challenge["max_attempts"]) else "pending"

@@ -40,9 +40,9 @@ from peradox.services.proxy_check import direct_egress_ip, lookup_region, probe_
 from peradox.transports import DEFAULT_TRANSPORT
 
 _TRANSPORT_BY_MODE = {
-    "fb_lite": "lite",
+    "fb_lite": "m",
     "fb_basic": "mbasic",
-    "fb_official": "official",
+    "fb_official": "m",
 }
 
 _MODE_LABELS = {"fb_lite": "FB Lite", "fb_basic": "FB Basic", "fb_official": "FB Official"}

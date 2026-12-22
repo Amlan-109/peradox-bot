@@ -134,6 +134,7 @@ async def _run(services, batch_id: str, bot) -> None:
         settings.pool_size,
         settings.rate_per_slot,
         settings.direct_concurrency,
+        settings.http_timeout,
     )
     trigger = Trigger(settings.http_timeout)
 
@@ -173,7 +174,7 @@ async def _run(services, batch_id: str, bot) -> None:
                 pool.release(index)
 
             if outcome.state in RETRYABLE and target["attempts"] < settings.retry_max:
-                session.rotate()
+                await session.rotate()
                 await asyncio.sleep(1.5 * (target["attempts"] + 1))
                 await repo.requeue_target(target["id"])
                 queue.put_nowait(target)
@@ -214,10 +215,12 @@ async def _run(services, batch_id: str, bot) -> None:
     except Exception:  # noqa: BLE001
         pass
 
+    await pool.open()
     try:
         workers = [asyncio.create_task(worker()) for _ in range(pool.concurrency)]
         await asyncio.gather(*workers)
     finally:
+        await pool.close()
         progress.cancel()
         current = asyncio.current_task()
         if RUNNING.get(batch_id) is current:

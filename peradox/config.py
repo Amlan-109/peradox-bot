@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import os
 from dataclasses import dataclass
@@ -37,12 +36,6 @@ def _parse_bool(raw: str | None, default: bool = True) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _derive_fernet_key(bot_token: str) -> str:
-    """Stable urlsafe-base64 Fernet key derived from the bot token."""
-    digest = hashlib.sha256(f"peradox-proxy::{bot_token}".encode("utf-8")).digest()
-    return base64.urlsafe_b64encode(digest).decode("ascii")
-
-
 @dataclass(frozen=True)
 class Plan:
     """A sellable subscription tier."""
@@ -69,8 +62,6 @@ PLANS: tuple[Plan, ...] = (
 PLANS_BY_CODE: dict[str, Plan] = {plan.code: plan for plan in PLANS}
 
 DEFAULT_PLAN_CODE = "7d"
-
-BULK_ENGINES = frozenset({"http", "playwright"})
 
 
 @dataclass(frozen=True)
@@ -100,30 +91,19 @@ class Settings:
     custom_sms_webhook_token: str
     require_opt_in: bool
     rate_limit_per_minute: int
-    fernet_key: str = ""
-    bulk_engine: str = "http"
-    pool_size: int = 250
-    rate_per_slot: int = 8
-    retry_max: int = 1
-    progress_ms: int = 2500
-    max_active_per_user: int = 1
-    direct_concurrency: int = 8
-    bulk_geo: str = ""
-    http_timeout: float = 15.0
-    inflight_ttl: int = 300
     playwright_proxy: str = ""
-    admin_contact_2: str = "@SOAIBISLAM07"
     default_locale: str = "en_US"
     default_locale_mode: str = "normal"
-    default_transport: str = "mbasic"
-    bulk_max_rows: int = 3000
-    bulk_max_bytes: int = 2097152
-    bulk_concurrency: int = 30
-    context_reuse: int = 100
-    playwright_timeout: float = 60.0
-    playwright_goto_timeout: float = 40.0
+    default_transport: str = "m"
+    bulk_max_rows: int = 5000
+    bulk_max_bytes: int = 524288
+    bulk_concurrency: int = 60
+    bulk_rpm_per_ip: int = 8
+    bulk_probe_count: int = 12
+    bulk_min_distinct_ips: int = 2
+    playwright_timeout: float = 25.0
     channel_bonus: int = 25
-    gift_key_code: str = ""
+    gift_key_code: str = "PRX-AM00-SI11-PX10"
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "Settings":
@@ -147,20 +127,11 @@ class Settings:
         if not webhook_secret and bot_token:
             webhook_secret = hashlib.sha256(bot_token.encode("utf-8")).hexdigest()[:32]
 
-        engine = os.getenv("BULK_ENGINE", "http").strip().lower()
-        if engine not in BULK_ENGINES:
-            engine = "http"
-
-        fernet_key = os.getenv("FERNET_KEY", "").strip() or _derive_fernet_key(bot_token)
-
         return cls(
             bot_token=bot_token,
             bot_name=os.getenv("BOT_NAME", "Peradox").strip() or "Peradox",
             admin_contact=os.getenv("ADMIN_CONTACT", "@amlan110").strip() or "@amlan110",
-            admin_contact_2=os.getenv("ADMIN_CONTACT_2", "@soaibislam07").strip() or "@soaibislam07",
-            admin_usernames=_parse_admin_usernames(
-                os.getenv("ADMIN_USERNAMES", "amlan110,soaibislam07")
-            ),
+            admin_usernames=_parse_admin_usernames(os.getenv("ADMIN_USERNAMES", "amlan110")),
             admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS", "")),
             required_channel_id=os.getenv("REQUIRED_CHANNEL_ID", "").strip(),
             required_channel_url=os.getenv("REQUIRED_CHANNEL_URL", "").strip(),
@@ -179,30 +150,21 @@ class Settings:
             custom_sms_webhook_url=os.getenv("CUSTOM_SMS_WEBHOOK_URL", "").strip(),
             custom_sms_webhook_token=os.getenv("CUSTOM_SMS_WEBHOOK_TOKEN", "").strip(),
             require_opt_in=_parse_bool(os.getenv("REQUIRE_OPT_IN"), default=True),
-            rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "600"))),
-            fernet_key=fernet_key,
-            bulk_engine=engine,
-            pool_size=max(1, min(1000, int(os.getenv("POOL_SIZE", "250")))),
-            rate_per_slot=max(1, min(120, int(os.getenv("RATE_PER_SLOT", "8")))),
-            retry_max=max(0, min(5, int(os.getenv("RETRY_MAX", "1")))),
-            progress_ms=max(1000, int(os.getenv("PROGRESS_MS", "2500"))),
-            max_active_per_user=max(1, int(os.getenv("MAX_ACTIVE_PER_USER", "1"))),
-            direct_concurrency=max(1, min(20, int(os.getenv("DIRECT_CONCURRENCY", "8")))),
-            bulk_geo=os.getenv("BULK_GEO", "").strip().upper(),
-            http_timeout=max(5.0, float(os.getenv("HTTP_TIMEOUT", "15"))),
-            inflight_ttl=max(60, int(os.getenv("INFLIGHT_TTL", "300"))),
+            rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "5000"))),
             playwright_proxy=os.getenv("PLAYWRIGHT_PROXY", "").strip(),
-            playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "60"))),
-            playwright_goto_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_GOTO_TIMEOUT", "40"))),
+            playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "25"))),
             default_locale=os.getenv("DEFAULT_LOCALE", "en_US").strip() or "en_US",
             default_locale_mode=os.getenv("DEFAULT_LOCALE_MODE", "normal").strip(),
-            default_transport=os.getenv("DEFAULT_TRANSPORT", "mbasic").strip(),
-            bulk_max_rows=max(1, int(os.getenv("BULK_MAX_ROWS", "3000"))),
-            bulk_max_bytes=max(1024, int(os.getenv("BULK_MAX_BYTES", "2097152"))),
-            bulk_concurrency=max(1, min(60, int(os.getenv("BULK_CONCURRENCY", "30")))),
-            context_reuse=max(1, int(os.getenv("PLAYWRIGHT_CONTEXT_REUSE", "100"))),
+            default_transport=os.getenv("DEFAULT_TRANSPORT", "m").strip(),
+            bulk_max_rows=max(1, int(os.getenv("BULK_MAX_ROWS", "5000"))),
+            bulk_max_bytes=max(1024, int(os.getenv("BULK_MAX_BYTES", "524288"))),
+            bulk_concurrency=max(1, min(120, int(os.getenv("BULK_CONCURRENCY", "60")))),
+            bulk_rpm_per_ip=max(1, min(30, int(os.getenv("BULK_RPM_PER_IP", "8")))),
+            bulk_probe_count=max(2, int(os.getenv("BULK_PROBE_COUNT", "12"))),
+            bulk_min_distinct_ips=max(1, int(os.getenv("BULK_MIN_DISTINCT_IPS", "2"))),
             channel_bonus=max(0, int(os.getenv("CHANNEL_BONUS", "25"))),
-            gift_key_code=os.getenv("GIFT_KEY_CODE", "").strip().upper(),
+            gift_key_code=os.getenv("GIFT_KEY_CODE", "PRX-AM00-SI11-PX10").strip().upper()
+            or "PRX-AM00-SI11-PX10",
         )
 
     def ensure_directories(self) -> None:
@@ -217,12 +179,6 @@ class Settings:
     @property
     def cheapest_plan(self) -> Plan:
         return PLANS[0]
-
-    @property
-    def admin_contacts(self) -> str:
-        """All operator handles, for user-facing contact lines."""
-        handles = [self.admin_contact, self.admin_contact_2]
-        return " or ".join(dict.fromkeys(h for h in handles if h))
 
     def is_admin(self, user_id: int | None, username: str | None) -> bool:
         """Return True if the Telegram user matches configured admin IDs or usernames."""
