@@ -100,17 +100,17 @@ class Settings:
     custom_sms_webhook_token: str
     require_opt_in: bool
     rate_limit_per_minute: int
-    fernet_key: str
-    bulk_engine: str
-    pool_size: int
-    rate_per_slot: int
-    retry_max: int
-    progress_ms: int
-    max_active_per_user: int
-    direct_concurrency: int
-    bulk_geo: str
-    http_timeout: float
-    inflight_ttl: int
+    fernet_key: str = ""
+    bulk_engine: str = "http"
+    pool_size: int = 250
+    rate_per_slot: int = 8
+    retry_max: int = 1
+    progress_ms: int = 2500
+    max_active_per_user: int = 1
+    direct_concurrency: int = 8
+    bulk_geo: str = ""
+    http_timeout: float = 15.0
+    inflight_ttl: int = 300
     playwright_proxy: str = ""
     admin_contact_2: str = "@SOAIBISLAM07"
     default_locale: str = "en_US"

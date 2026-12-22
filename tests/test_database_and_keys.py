@@ -36,6 +36,17 @@ def make_settings(tmp_path: Path, **overrides: object) -> Settings:
         custom_sms_webhook_token="",
         require_opt_in=True,
         rate_limit_per_minute=30,
+        fernet_key="MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=",
+        bulk_engine="http",
+        pool_size=10,
+        rate_per_slot=8,
+        retry_max=1,
+        progress_ms=2500,
+        max_active_per_user=1,
+        direct_concurrency=4,
+        bulk_geo="",
+        http_timeout=15.0,
+        inflight_ttl=300,
     )
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]

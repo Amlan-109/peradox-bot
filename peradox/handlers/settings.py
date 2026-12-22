@@ -9,6 +9,7 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
+from peradox.engine.geo import dial_code, flag, region_from_input
 from peradox.handlers.context import ensure_user, get_services, reply_target
 from peradox.keyboards import (
     build_language_keyboard,
@@ -20,21 +21,31 @@ from peradox.services.proxy_check import ProxyFormatError, parse_proxy, proxy_ur
 
 
 async def proxy_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show proxy settings with the saved route."""
+    """Show proxy settings with the saved route and number country."""
     user = await ensure_user(update, context)
     if user is None:
         return
     svc = get_services(context)
     s = await svc.repo.get_settings(user["user_id"])
     saved = s.get("proxy_url")
+    region = s.get("proxy_region")
     body = (
         "🌐 <b>Proxy</b>\n"
         "Use Test Connection for backend evidence. Number results show the actual route used."
     )
     if saved:
         body += f"\n\nSaved custom proxy\n<code>{escape(saved)}</code>"
+    if region:
+        body += (
+            f"\n\n🌍 Local numbers default to {flag(region)} <b>{escape(region)}</b> "
+            f"({dial_code(region)}) — no country code needed."
+        )
+    else:
+        body += "\n\n🌍 No country set. Local numbers need a country code, or set the Country here."
     await reply_target(
-        update, body, reply_markup=build_proxy_keyboard(s.get("proxy_mode", "direct"), saved)
+        update,
+        body,
+        reply_markup=build_proxy_keyboard(s.get("proxy_mode", "direct"), saved, region),
     )
 
 
@@ -50,6 +61,7 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     svc = get_services(context)
     action = query.data.split(":", 1)[1]
     s = await svc.repo.get_settings(user["user_id"])
+    region = s.get("proxy_region")
 
     if action == "noop":
         return
@@ -62,6 +74,16 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         return
 
+    if action == "country":
+        context.user_data["awaiting"] = "set_proxy_region"
+        await reply_target(
+            update,
+            "Send the country for local numbers: a 2-letter code (<code>BD</code>) "
+            "or a dial prefix (<code>+880</code>).\n\n"
+            "This is applied automatically when you save a proxy, so only use this to correct it.",
+        )
+        return
+
     if action in {"direct", "server"}:
         stored = "server_default" if action == "server" else "direct"
         await svc.repo.set_setting(user["user_id"], "proxy_mode", stored)
@@ -69,7 +91,7 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await reply_target(
             update,
             f"✅ Proxy mode: <b>{label}</b>",
-            reply_markup=build_proxy_keyboard(stored, s.get("proxy_url")),
+            reply_markup=build_proxy_keyboard(stored, s.get("proxy_url"), region),
         )
         return
 
@@ -97,7 +119,7 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             update,
             (f"✅ Route OK\nEgress IP: <code>{escape(detail)}</code>" if ok
              else f"❌ Route failed: {escape(detail)}"),
-            reply_markup=build_proxy_keyboard(s.get("proxy_mode", "direct"), s.get("proxy_url")),
+            reply_markup=build_proxy_keyboard(s.get("proxy_mode", "direct"), s.get("proxy_url"), region),
         )
 
 

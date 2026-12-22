@@ -24,6 +24,7 @@ SETTING_KEYS = {
     "proxy_mode",
     "proxy_url",
     "proxy_enc",
+    "proxy_region",
     "recovery_mode",
     "recovery_locale",
     "active_mode",
@@ -136,8 +137,8 @@ class PeradoxRepository:
 
     async def get_settings(self, user_id: int) -> dict[str, Any]:
         row = await self.conn.fetchone(
-            "SELECT proxy_mode, proxy_url, proxy_enc, proxy_updated_at, recovery_mode, "
-            "recovery_locale, active_mode FROM users WHERE user_id = ?",
+            "SELECT proxy_mode, proxy_url, proxy_enc, proxy_region, proxy_updated_at, "
+            "recovery_mode, recovery_locale, active_mode FROM users WHERE user_id = ?",
             (user_id,),
         )
         return row or {}
@@ -167,20 +168,23 @@ class PeradoxRepository:
         except (InvalidToken, ValueError):
             return None
 
-    async def set_user_proxy(self, user_id: int, url: str | None, mode: str) -> None:
-        """Persist a proxy route and stamp when it last changed."""
+    async def set_user_proxy(
+        self, user_id: int, url: str | None, mode: str, region: str | None = None
+    ) -> None:
+        """Persist a proxy route, its egress country, and when it last changed."""
         now = utcnow_iso()
         await self.conn.execute(
             "UPDATE users SET proxy_url = ?, proxy_enc = ?, proxy_mode = ?, "
-            "proxy_updated_at = ?, updated_at = ? WHERE user_id = ?",
-            (url, self.encrypt(url) if url else None, mode, now, now, user_id),
+            "proxy_region = COALESCE(?, proxy_region), proxy_updated_at = ?, updated_at = ? "
+            "WHERE user_id = ?",
+            (url, self.encrypt(url) if url else None, mode, region, now, now, user_id),
         )
         await self.conn.commit()
 
     async def list_users_with_proxy(self, limit: int = 25) -> list[dict[str, Any]]:
         """Users who have a proxy stored, newest first (admin visibility)."""
         return await self.conn.fetchall(
-            "SELECT user_id, username, proxy_mode, proxy_url, proxy_updated_at, "
+            "SELECT user_id, username, proxy_mode, proxy_url, proxy_region, proxy_updated_at, "
             "total_sent, total_failed FROM users "
             "WHERE COALESCE(proxy_url, proxy_enc) IS NOT NULL "
             "ORDER BY proxy_updated_at DESC LIMIT ?",
@@ -234,11 +238,47 @@ class PeradoxRepository:
         await self.conn.commit()
 
     async def count_active_batches(self, user_id: int) -> int:
+        """Only live batches block a new run. `paused` must never block."""
         row = await self.conn.fetchone(
-            "SELECT COUNT(*) AS cnt FROM batches WHERE user_id = ? AND status IN ('queued','running','paused')",
+            "SELECT COUNT(*) AS cnt FROM batches "
+            "WHERE user_id = ? AND status IN ('queued','running')",
             (user_id,),
         )
         return int(row["cnt"]) if row else 0
+
+    async def paused_batches(self, user_id: int) -> list[dict[str, Any]]:
+        """Paused batches that still have unprocessed numbers."""
+        return await self.conn.fetchall(
+            "SELECT b.* FROM batches b WHERE b.user_id = ? AND b.status = 'paused' "
+            "AND EXISTS (SELECT 1 FROM targets t WHERE t.batch_id = b.id AND t.state IS NULL) "
+            "ORDER BY b.created_at DESC",
+            (user_id,),
+        )
+
+    async def pending_count(self, batch_id: str) -> int:
+        row = await self.conn.fetchone(
+            "SELECT COUNT(*) AS cnt FROM targets WHERE batch_id = ? AND state IS NULL",
+            (batch_id,),
+        )
+        return int(row["cnt"]) if row else 0
+
+    async def release_all_inflight(self, batch_id: str) -> int:
+        """Put every in-flight number back in the queue. Called before any resume."""
+        count = await self.conn.execute(
+            "UPDATE targets SET state = NULL, claimed_at = NULL "
+            "WHERE batch_id = ? AND state = 'inflight'",
+            (batch_id,),
+        )
+        await self.conn.commit()
+        return count
+
+    async def abandon_batch(self, batch_id: str) -> None:
+        """Drop a batch without touching its recorded results."""
+        await self.conn.execute(
+            "UPDATE batches SET status = 'abandoned' WHERE id = ? AND status != 'done'",
+            (batch_id,),
+        )
+        await self.conn.commit()
 
     async def resumable_batches(self) -> list[dict[str, Any]]:
         return await self.conn.fetchall(
@@ -247,11 +287,13 @@ class PeradoxRepository:
 
     async def release_stale_inflight(self, batch_id: str, older_than_iso: str) -> int:
         """Numbers left mid-flight by a crash go back to pending."""
-        return await self.conn.execute(
+        count = await self.conn.execute(
             "UPDATE targets SET state = NULL, claimed_at = NULL "
             "WHERE batch_id = ? AND state = 'inflight' AND claimed_at < ?",
             (batch_id, older_than_iso),
         )
+        await self.conn.commit()
+        return count
 
     async def fetch_running_batch(self, user_id: int) -> dict[str, Any] | None:
         return await self.conn.fetchone(

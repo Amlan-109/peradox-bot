@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import phonenumbers
+
 from peradox.locales import DEFAULT_LOCALE, LOCALE_CODES
 
 
@@ -67,6 +69,40 @@ NEUTRAL = GeoProfile(
     accept_lang="en-US,en;q=0.9",
     locale=DEFAULT_LOCALE,
 )
+
+
+def flag(region: str | None) -> str:
+    """Regional-indicator emoji for an alpha-2 code."""
+    region = (region or "").upper()
+    if len(region) != 2 or not region.isalpha():
+        return "🏳"
+    return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in region)
+
+
+def dial_code(region: str | None) -> str:
+    """`+880` style dial prefix, or empty when unknown."""
+    if not region:
+        return ""
+    code = phonenumbers.country_code_for_region(region.upper())
+    return f"+{code}" if code else ""
+
+
+def region_from_input(text: str | None) -> str | None:
+    """Accept `BD`, `bd`, `880` or `+880`."""
+    token = (text or "").strip().upper()
+    if len(token) == 2 and token.isalpha():
+        return token if phonenumbers.country_code_for_region(token) else None
+    digits = token.lstrip("+").strip()
+    if digits.isdigit():
+        return phonenumbers.region_code_for_country_code(int(digits)) or None
+    return None
+
+
+def region_from_settings(stored: dict, fallback: str | None = None) -> str | None:
+    """The proxy's country when a custom proxy is active, else the forced geo."""
+    if stored.get("proxy_mode") == "custom" and stored.get("proxy_region"):
+        return str(stored["proxy_region"]).upper()
+    return (fallback or "").upper() or None
 
 
 def geo_for_region(region: str | None) -> GeoProfile:

@@ -25,6 +25,11 @@ def normalize(raw: str, default_region: str | None = None) -> str | None:
     return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
 
 
+def resolve_number(raw: str, region: str | None) -> str | None:
+    """One typed number to E.164, using `region` for local input."""
+    return normalize(raw, region)
+
+
 def region_of(e164: str) -> str | None:
     try:
         return phonenumbers.region_code_for_number(phonenumbers.parse(e164, None))

@@ -48,8 +48,15 @@ class MessagingProvider(Protocol):
     name: str
 
     async def send(
-        self, recipient: str, body: str, channel: str = "sms", proxy: str | None = None,
-        locale: str | None = None, locale_mode: str = "normal", transport: str = "fb_official",fallback: bool = True,
+        self,
+        recipient: str,
+        body: str,
+        channel: str = "sms",
+        proxy: str | None = None,
+        locale: str | None = None,
+        locale_mode: str = "normal",
+        transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         ...
 
@@ -98,6 +105,7 @@ class TwilioMessagingProvider:
         locale: str | None = None,
         locale_mode: str = "normal",
         transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         if not (self.account_sid and self.auth_token and self.from_number):
             return DeliveryResult(
@@ -162,6 +170,7 @@ class WebhookMessagingProvider:
         locale: str | None = None,
         locale_mode: str = "normal",
         transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         if not self.webhook_url:
             return DeliveryResult(
@@ -381,6 +390,7 @@ class PlaywrightMessagingProvider:
         locale: str | None = None,
         locale_mode: str = "normal",
         transport: str = "fb_official",
+        fallback: bool = True,
     ) -> DeliveryResult:
         if body.startswith("PROXY:"):
             first_line, _, rest = body.partition("\n")

@@ -15,7 +15,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from peradox.config import Settings
 from peradox.db.repository import PeradoxRepository
-from peradox.engine.geo import GeoProfile
+from peradox.engine.geo import GeoProfile, geo_for_region
 from peradox.engine.pool import ProxyPool
 from peradox.engine.trigger import RETRYABLE, TERMINAL, Trigger
 from peradox.services.proxy_check import parse_gateway
@@ -24,6 +24,7 @@ logger = logging.getLogger("peradox.engine.batch")
 
 RUNNING: dict[str, asyncio.Task] = {}
 CANCELLED: set[str] = set()
+STOP_REASON: dict[str, str] = {}
 
 STATE_KEYS = {
     "OK_SMS": "ok",
@@ -51,6 +52,15 @@ def running_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def paused_keyboard(batch_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("▶️ Resume", callback_data=f"bulk:resume:{batch_id}")],
+            [InlineKeyboardButton("🆕 Start fresh", callback_data="bulk:new")],
+        ]
+    )
+
+
 async def start(
     services,
     batch_id: str,
@@ -61,11 +71,21 @@ async def start(
     if previous is not None and not previous.done():
         previous.cancel()
     CANCELLED.discard(batch_id)
+    STOP_REASON.pop(batch_id, None)
     RUNNING[batch_id] = asyncio.create_task(_run(services, batch_id, bot))
 
 
 async def cancel(batch_id: str) -> None:
     CANCELLED.add(batch_id)
+
+
+async def resume(services, batch_id: str, bot) -> bool:
+    """Re-arm a paused batch. Returns False if there is nothing to run."""
+    batch = await services.repo.get_batch(batch_id)
+    if batch is None or batch["status"] == "done":
+        return False
+    await start(services, batch_id, bot)
+    return True
 
 
 async def resume_all(services, bot) -> int:
@@ -87,23 +107,17 @@ async def _run(services, batch_id: str, bot) -> None:
     repo: PeradoxRepository = services.repo
 
     batch = await repo.get_batch(batch_id)
-    if batch is None or batch["status"] in {"done", "failed"}:
+    if batch is None or batch["status"] in {"done", "failed", "abandoned"}:
         RUNNING.pop(batch_id, None)
         return
 
+    # Anything a crash or cancel left mid-flight goes back in the queue first.
+    await repo.release_all_inflight(batch_id)
     await repo.set_batch_status(batch_id, "running")
     pending = await repo.pending_targets(batch_id)
     if not pending:
         await _finish(services, batch_id, bot)
         return
-
-    geo = GeoProfile(
-        region=batch["geo"],
-        proxy_cc=batch["geo"].lower(),
-        accept_lang="en-US,en;q=0.9",
-        locale=batch["locale"] or "en_US",
-    )
-    from peradox.engine.geo import geo_for_region
 
     geo = geo_for_region(batch["geo"])
     if batch["locale"]:
@@ -140,8 +154,11 @@ async def _run(services, batch_id: str, bot) -> None:
         nonlocal done, stopped
         while True:
             async with lock:
-                if stopped or batch_id in CANCELLED:
+                if stopped:
+                    return
+                if batch_id in CANCELLED:
                     stopped = True
+                    STOP_REASON.setdefault(batch_id, "cancelled")
                     return
                 try:
                     target = queue.get_nowait()
@@ -165,11 +182,12 @@ async def _run(services, batch_id: str, bot) -> None:
             if outcome.state not in TERMINAL:
                 outcome = type(outcome)(state="UNKNOWN", masked=None)
 
+            key = STATE_KEYS.get(outcome.state, "unknown")
             await repo.settle_target(target["id"], outcome.state, outcome.masked)
             await repo.bump_batch_progress(batch_id, 1 if outcome.state == "OK_SMS" else 0, 1)
 
             async with lock:
-                stats[STATE_KEYS[outcome.state]] += 1
+                stats[key] += 1
                 done += 1
 
             if outcome.state == "OK_SMS":
@@ -178,8 +196,13 @@ async def _run(services, batch_id: str, bot) -> None:
                 except Exception:  # noqa: BLE001
                     pass
 
-            if done >= 20 and stats["ok"] == 0 and done >= 10:
-                stopped = True
+            async with lock:
+                if done >= 20 and stats["ok"] == 0 and not stopped:
+                    stopped = True
+                    STOP_REASON.setdefault(
+                        batch_id,
+                        "no SMS in the first 20 — routing, proxy or checkpoint problem",
+                    )
 
     _decision = None
     try:
@@ -196,7 +219,9 @@ async def _run(services, batch_id: str, bot) -> None:
         await asyncio.gather(*workers)
     finally:
         progress.cancel()
-        RUNNING.pop(batch_id, None)
+        current = asyncio.current_task()
+        if RUNNING.get(batch_id) is current:
+            RUNNING.pop(batch_id, None)
         await _finish(services, batch_id, bot)
 
 
@@ -233,17 +258,24 @@ async def _progress(repo, bot, batch, pool, done_fn, stats, lock) -> None:
 
 async def _finish(services, batch_id: str, bot) -> None:
     repo: PeradoxRepository = services.repo
+    owner = RUNNING.get(batch_id)
+    if owner is not None and not owner.done():
+        # A newer task already owns this batch; it will report the outcome.
+        return
+
     batch = await repo.get_batch(batch_id)
     if batch is None:
         return
 
+    await repo.release_all_inflight(batch_id)
     counts = await repo.batch_counts(batch_id)
     rows = await repo.batch_targets(batch_id)
     pending = counts.pop("PENDING", 0)
-    inflight = counts.pop("inflight", 0)
+    counts.pop("inflight", 0)
     ok = counts.get("OK_SMS", 0)
-    status = "done" if pending + inflight == 0 else "paused"
+    status = "done" if pending == 0 else "paused"
     await repo.set_batch_status(batch_id, status)
+    reason = STOP_REASON.pop(batch_id, None)
 
     buffer = io.StringIO()
     writer = csv.writer(buffer)
@@ -252,23 +284,29 @@ async def _finish(services, batch_id: str, bot) -> None:
         writer.writerow([row["number"], row["state"] or "pending", row["masked"] or ""])
 
     summary = (
-        f"<b>BULK RECOVERY · {batch['geo']} · {'COMPLETE' if status == 'done' else 'PAUSED'}</b>\n"
+        f"<b>BULK RECOVERY · {batch['geo']} · "
+        f"{'COMPLETE' if status == 'done' else 'PAUSED'}</b>\n"
         f"Triggered {ok} · No account {counts.get('NO_ACCOUNT', 0)} · "
         f"Checkpoint {counts.get('CHECKPOINT', 0)}\n"
         f"Throttled {counts.get('RATE_LIMITED', 0)} · "
         f"Proxy fails {counts.get('PROXY_FAIL', 0)} · Unknown {counts.get('UNKNOWN', 0)}"
     )
-    if pending or inflight:
-        summary += f"\n⚠️ {pending + inflight} still queued — send /bulksend to resume."
+    if reason:
+        summary += f"\n⚠️ Stopped: {reason}."
+    if pending:
+        summary += f"\n{pending} still queued — tap Resume, or start fresh."
 
+    markup = (
+        InlineKeyboardMarkup([[InlineKeyboardButton("🚀 New Bulk", callback_data="bulk:new")]])
+        if status == "done"
+        else paused_keyboard(batch_id)
+    )
     try:
         await bot.edit_message_text(
             chat_id=batch["chat_id"],
             message_id=batch["msg_id"],
             text=summary,
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("🚀 New Bulk", callback_data="bulk:new")]]
-            ),
+            reply_markup=markup,
         )
     except Exception:  # noqa: BLE001
         pass

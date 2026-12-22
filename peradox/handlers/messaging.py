@@ -8,6 +8,8 @@ from html import escape
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
+from peradox.engine.geo import dial_code, flag, region_from_input, region_from_settings
+from peradox.engine.normalize import resolve_number
 from peradox.handlers.account import handle_payment_tx_input, process_key_redemption
 from peradox.handlers.context import (
     check_and_prompt_quota,
@@ -32,10 +34,9 @@ from peradox.locales import LOCALE_CODES
 from peradox.services.messaging import (
     DeliveryResult,
     ProxyFormatError,
-    normalize_e164,
     parse_proxy_url,
 )
-from peradox.services.proxy_check import direct_egress_ip, probe_egress_ip
+from peradox.services.proxy_check import direct_egress_ip, lookup_region, probe_egress_ip
 from peradox.transports import DEFAULT_TRANSPORT
 
 _TRANSPORT_BY_MODE = {
@@ -538,25 +539,56 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
             return
 
+        region = await lookup_region(egress_ip)
+        geo_line = (
+            f"\n🌍 Country: {flag(region)} <b>{region}</b> ({dial_code(region)}) — "
+            "local numbers need no country code."
+            if region
+            else "\n🌍 Country unknown. Tap Country and set it, or include the country code."
+        )
+
         if "direct_ip" not in context.bot_data:
             context.bot_data["direct_ip"] = await direct_egress_ip()
         if egress_ip == context.bot_data["direct_ip"]:
             clear_pending_state(context)
-            await svc.repo.set_user_proxy(user["user_id"], cleaned, "custom")
+            await svc.repo.set_user_proxy(user["user_id"], cleaned, "custom", region)
             await reply_target(
                 update,
                 f"⚠️ Proxy saved, but its egress IP <code>{escape(egress_ip)}</code> "
-                "matches your server IP — traffic may not be routed through it.",
-                reply_markup=build_proxy_keyboard("custom", cleaned),
+                f"matches your server IP — traffic may not be routed through it.{geo_line}",
+                reply_markup=build_proxy_keyboard("custom", cleaned, region),
             )
             return
 
         clear_pending_state(context)
-        await svc.repo.set_user_proxy(user["user_id"], cleaned, "custom")
+        await svc.repo.set_user_proxy(user["user_id"], cleaned, "custom", region)
         await reply_target(
             update,
-            f"✅ <b>Proxy Connected Successfully!</b>\n\n🌐 External IP: <code>{escape(egress_ip)}</code>",
-            reply_markup=build_proxy_keyboard("custom", cleaned),
+            f"✅ <b>Proxy Connected Successfully!</b>\n\n"
+            f"🌐 External IP: <code>{escape(egress_ip)}</code>{geo_line}",
+            reply_markup=build_proxy_keyboard("custom", cleaned, region),
+        )
+        return
+
+    if state == "set_proxy_region":
+        region = region_from_input(text)
+        if region is None:
+            await reply_target(
+                update,
+                "❌ Unrecognised country. Send a 2-letter code like <code>BD</code> "
+                "or a dial prefix like <code>+880</code>.",
+            )
+            return
+        clear_pending_state(context)
+        stored = await svc.repo.get_settings(user["user_id"])
+        await svc.repo.set_setting(user["user_id"], "proxy_region", region)
+        await reply_target(
+            update,
+            f"✅ Country set: {flag(region)} <b>{region}</b> ({dial_code(region)}). "
+            "Local numbers will be completed with this prefix.",
+            reply_markup=build_proxy_keyboard(
+                stored.get("proxy_mode", "direct"), stored.get("proxy_url"), region
+            ),
         )
         return
 
@@ -576,9 +608,11 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if state == "contact_add":
         parts = text.split(maxsplit=1)
-        phone = normalize_e164(parts[0])
+        stored = await svc.repo.get_settings(user["user_id"])
+        region = region_from_settings(stored, svc.settings.bulk_geo)
+        phone = resolve_number(parts[0], region)
         if phone is None:
-            await reply_target(update, "❌ Invalid E.164 phone number. Try e.g. <code>+8801712345678 Alice</code>")
+            await reply_target(update, "❌ Invalid phone number. Try e.g. <code>+8801712345678 Alice</code>")
             return
         label = parts[1].strip() if len(parts) > 1 else None
         await svc.repo.upsert_contact(user["user_id"], phone, label=label)
@@ -591,9 +625,11 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if state == "contact_stop":
-        phone = normalize_e164(text)
+        stored = await svc.repo.get_settings(user["user_id"])
+        region = region_from_settings(stored, svc.settings.bulk_geo)
+        phone = resolve_number(text, region)
         if phone is None:
-            await reply_target(update, "❌ Invalid E.164 phone number.")
+            await reply_target(update, "❌ Invalid phone number.")
             return
         await svc.repo.upsert_contact(user["user_id"], phone)
         await svc.repo.opt_out_contact(user["user_id"], phone)
@@ -606,9 +642,15 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if state == "single_recipient":
-        phone = normalize_e164(text)
+        stored = await svc.repo.get_settings(user["user_id"])
+        region = region_from_settings(stored, svc.settings.bulk_geo)
+        phone = resolve_number(text, region)
         if phone is None:
-            await reply_target(update, "❌ Invalid E.164 phone number (example: <code>+8801712345678</code>).")
+            hint = f" for {region}" if region else ""
+            await reply_target(
+                update,
+                f"❌ Invalid phone number{hint} (example: <code>+8801712345678</code>).",
+            )
             return
         context.user_data["draft_recipient"] = phone
         context.user_data["awaiting"] = "single_body"
@@ -644,12 +686,18 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if decision is None:
             clear_pending_state(context)
             return
+        stored = await svc.repo.get_settings(user["user_id"])
+        region = region_from_settings(stored, svc.settings.bulk_geo)
+        phone = resolve_number(text, region)
+        if phone is None:
+            await reply_target(update, "❌ Invalid phone number. Try again or /cancel.")
+            return
         clear_pending_state(context)
         ack = await reply_target(
             update, "⏳ <b>Sending OTP…</b>\nContacting Facebook, usually 5–15s."
         )
         context.application.create_task(
-            _finish_otp(update, context, user, text, decision, ack)
+            _finish_otp(update, context, user, phone, decision, ack)
         )
         return
 
@@ -658,7 +706,10 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if len(parts) != 2:
             await reply_target(update, "❌ Send phone and 6-digit code like: <code>+8801712345678 123456</code>")
             return
-        ok, status = await svc.otp.verify_otp(user["user_id"], parts[0], parts[1])
+        stored = await svc.repo.get_settings(user["user_id"])
+        region = region_from_settings(stored, svc.settings.bulk_geo)
+        phone = resolve_number(parts[0], region) or parts[0]
+        ok, status = await svc.otp.verify_otp(user["user_id"], phone, parts[1])
         clear_pending_state(context)
         msg_map = {
             "verified": "✅ <b>OTP Verified Successfully!</b>",
@@ -672,7 +723,9 @@ async def route_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if not state:
-        phone = normalize_e164(text)
+        stored = await svc.repo.get_settings(user["user_id"])
+        region = region_from_settings(stored, svc.settings.bulk_geo)
+        phone = resolve_number(text, region)
         if phone:
             if not await check_channel_gate(update, context, user):
                 return

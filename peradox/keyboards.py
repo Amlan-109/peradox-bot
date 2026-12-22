@@ -9,6 +9,15 @@ from telegram import (
     ReplyKeyboardMarkup,
 )
 from peradox.config import PLANS
+try:
+    from peradox.engine.geo import flag
+except ImportError:  # geo.py out of date — keep the bot importable
+
+    def flag(region: str | None) -> str:
+        region = (region or "").upper()
+        if len(region) != 2 or not region.isalpha():
+            return "🏳"
+        return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in region)
 from peradox.locales import LOCALE_LABELS, clamp_page, page_count, page_slice
 
 
@@ -310,11 +319,22 @@ def build_timezone_keyboard(current_tz: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def build_proxy_keyboard(mode: str, saved: str | None) -> InlineKeyboardMarkup:
-    """Proxy settings screen."""
+def build_proxy_keyboard(
+    mode: str, saved: str | None, region: str | None = None
+) -> InlineKeyboardMarkup:
+    """Proxy settings screen, including the number country for local input."""
     rows: list[list[InlineKeyboardButton]] = []
     if saved:
         rows.append([InlineKeyboardButton(f"💾 Saved: {saved[:32]}", callback_data="proxy:noop")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"🌍 Country · {flag(region)} {region}" if region else "🌍 Country · not set",
+                callback_data="proxy:country",
+                style=STYLE_PRIMARY if region else None,
+            )
+        ]
+    )
     rows += [
         [
             InlineKeyboardButton("✏️ Set / Change Proxy", callback_data="proxy:set", style=STYLE_PRIMARY),

@@ -1,4 +1,4 @@
-"""Proxy parsing (static IP or sticky gateway) and live egress probes."""
+"""Proxy parsing (static IP or sticky gateway), live egress probes, geo lookup."""
 
 from __future__ import annotations
 
@@ -113,6 +113,34 @@ async def _egress_ip(url: str | None) -> str | None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("proxy probe failed: %s", exc)
         return None
+
+
+async def lookup_region(ip: str | None) -> str | None:
+    """ISO-3166 alpha-2 for an egress IP, best effort. Two providers, direct call."""
+    if not ip:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                f"http://ip-api.com/json/{ip}", params={"fields": "status,countryCode"}
+            )
+            data = response.json()
+        code = data.get("countryCode")
+        if data.get("status") == "success" and code:
+            return str(code).upper()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("geo lookup failed on ip-api: %s", exc)
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(f"https://ipwho.is/{ip}")
+            data = response.json()
+        code = data.get("country_code")
+        if data.get("success") and code:
+            return str(code).upper()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("geo lookup failed on ipwho: %s", exc)
+    return None
 
 
 async def probe_egress_ip(raw: str) -> str | None:

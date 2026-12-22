@@ -35,6 +35,7 @@ USER_COMMANDS = [
     BotCommand("menu", "Show the main menu / restore buttons"),
     BotCommand("send", "Send a single authorized SMS"),
     BotCommand("bulksend", "Bulk recovery run"),
+    BotCommand("bulkreset", "Drop paused batches and unblock new runs"),
     BotCommand("otp", "2FA OTP issuance & verification"),
     BotCommand("contacts", "Manage opt-in consent & STOP list"),
     BotCommand("files", "Download delivery & contact CSVs"),
@@ -134,6 +135,7 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CommandHandler("files", account.files_cmd))
     app.add_handler(CommandHandler("send", messaging.single_sms_cmd))
     app.add_handler(CommandHandler("bulksend", messaging.bulk_sms_cmd))
+    app.add_handler(CommandHandler("bulkreset", bulk.reset_batches_cmd))
     app.add_handler(CommandHandler("otp", messaging.otp_cmd))
     app.add_handler(CommandHandler("contacts", messaging.contacts_cmd))
 
