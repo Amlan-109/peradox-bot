@@ -17,7 +17,7 @@ from peradox.config import Settings
 from peradox.db.repository import PeradoxRepository
 from peradox.engine.geo import GeoProfile, geo_for_region
 from peradox.engine.pool import ProxyPool
-from peradox.engine.trigger import RETRYABLE, TERMINAL, Trigger
+from peradox.engine.trigger import RETRYABLE, TERMINAL, Outcome, Trigger
 from peradox.services.proxy_check import parse_gateway
 
 logger = logging.getLogger("peradox.engine.batch")
@@ -125,7 +125,8 @@ async def _run(services, batch_id: str, bot) -> None:
 
     try:
         gateway = parse_gateway(await repo.resolve_proxy(batch["user_id"], settings.playwright_proxy))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("proxy unusable for %s: %r", batch_id, exc)
         gateway = None
 
     pool = ProxyPool(
@@ -146,6 +147,7 @@ async def _run(services, batch_id: str, bot) -> None:
     done = 0
     stopped = False
     lock = asyncio.Lock()
+    fatal: list[str] = []
 
     progress = asyncio.create_task(
         _progress(repo, bot, batch, pool, lambda: done, stats, lock)
@@ -170,18 +172,28 @@ async def _run(services, batch_id: str, bot) -> None:
             index, session = await pool.acquire()
             try:
                 outcome = await trigger.run(session, target["number"], geo)
+            except asyncio.CancelledError:
+                pool.release(index)
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("target %s raised", target["number"])
+                fatal.append(f"{type(exc).__name__}: {str(exc)[:140]}")
+                outcome = Outcome("UNKNOWN")
             finally:
                 pool.release(index)
 
             if outcome.state in RETRYABLE and target["attempts"] < settings.retry_max:
-                await session.rotate()
+                try:
+                    await session.rotate()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("rotate failed: %r", exc)
                 await asyncio.sleep(1.5 * (target["attempts"] + 1))
                 await repo.requeue_target(target["id"])
                 queue.put_nowait(target)
                 continue
 
             if outcome.state not in TERMINAL:
-                outcome = type(outcome)(state="UNKNOWN", masked=None)
+                outcome = Outcome("UNKNOWN")
 
             key = STATE_KEYS.get(outcome.state, "unknown")
             await repo.settle_target(target["id"], outcome.state, outcome.masked)
@@ -191,7 +203,7 @@ async def _run(services, batch_id: str, bot) -> None:
                 stats[key] += 1
                 done += 1
 
-            if outcome.state == "OK_SMS":
+            if outcome.state == "OK_SMS" and _decision is not None:
                 try:
                     await services.subscriptions.consume(batch["user_id"], _decision)
                 except Exception:  # noqa: BLE001
@@ -215,10 +227,18 @@ async def _run(services, batch_id: str, bot) -> None:
     except Exception:  # noqa: BLE001
         pass
 
-    await pool.open()
     try:
+        await pool.open()
         workers = [asyncio.create_task(worker()) for _ in range(pool.concurrency)]
-        await asyncio.gather(*workers)
+        results = await asyncio.gather(*workers, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(
+                result, asyncio.CancelledError
+            ):
+                logger.error("worker crashed: %r", result)
+                fatal.append(f"{type(result).__name__}: {str(result)[:140]}")
+        if done == 0 and fatal:
+            STOP_REASON.setdefault(batch_id, fatal[0])
     finally:
         await pool.close()
         progress.cancel()
