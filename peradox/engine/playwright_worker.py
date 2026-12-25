@@ -60,27 +60,33 @@ class PlaywrightWorker:
         await self._provider.shutdown()
 
     async def send(self, number: str) -> str:
-        """Run one number. Returns an Outcome state string."""
+        """Run one number. Returns an Outcome state string.
+
+        Dud sticky IPs (~40% of picks) fail the whole load, so retry
+        retryable failures with a fresh sticky session.
+        """
         async with self._sem:
-            proxy = _sticky_url(self._gateway, self._geo) if self._gateway else None
-            result = await self._provider.send(
-                number,
-                "",
-                proxy=proxy,
-                locale=self._locale,
-                transport="official",
-                fallback=False,
-            )
-            if result.success:
-                return "OK_SMS"
-            err = (result.error or "").lower()
-            if any(h in err for h in _CAPTCHA_HINTS):
-                return "CAPTCHA"
-            if "no facebook account" in err or "no account" in err:
-                return "NO_ACCOUNT"
-            if any(h in err for h in _RETRYABLE_HINTS):
-                return "PROXY_FAIL"
-            return "UNKNOWN"
+            for _attempt in range(3):
+                proxy = _sticky_url(self._gateway, self._geo) if self._gateway else None
+                result = await self._provider.send(
+                    number,
+                    "",
+                    proxy=proxy,
+                    locale=self._locale,
+                    transport="official",
+                    fallback=False,
+                )
+                if result.success:
+                    return "OK_SMS"
+                err = (result.error or "").lower()
+                if any(h in err for h in _CAPTCHA_HINTS):
+                    return "CAPTCHA"
+                if "no facebook account" in err or "no account" in err:
+                    return "NO_ACCOUNT"
+                if any(h in err for h in _RETRYABLE_HINTS):
+                    continue  # fresh sticky IP next attempt
+                return "UNKNOWN"
+            return "PROXY_FAIL"
 
     async def run_all(self, numbers: list[str]) -> list[str]:
         """Send every number concurrently (bounded by the semaphore)."""
