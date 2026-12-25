@@ -67,6 +67,7 @@ GEO: dict[str, GeoProfile] = {
     "DZ": _p("DZ", "fr", "fr_DZ"),
     "MA": _p("MA", "fr", "fr_MA"),
     "MN": _p("MN", "mn", "en_US"),
+    "KH": _p("KH", "km", "en_KH"),
 }
 
 NEUTRAL = GeoProfile(

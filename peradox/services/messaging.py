@@ -339,30 +339,27 @@ async def _trigger_facebook_sms_otp(
     """Drive Facebook's account-recovery flow far enough to fire a real SMS."""
     base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
     joiner = "&" if "?" in base else "?"
-    # wait_until="commit": slow residential IPs (e.g. MN) take >30s to
-    # finish subresources, so domcontentloaded never fires even though
-    # the response arrives in ~4s. networkidle below waits for the rest.
-    for _attempt in range(3):  # proxy tunnels drop often
+    for _attempt in range(2):  # proxy tunnels drop often; worker retries fresh IP
         try:
-            await page.goto(f"{base}{joiner}locale2={locale}", wait_until="commit", timeout=goto_timeout_ms)
+            await page.goto(f"{base}{joiner}locale2={locale}", wait_until="domcontentloaded", timeout=goto_timeout_ms)
             break
         except Exception:
-            await asyncio.sleep(4)
+            await asyncio.sleep(3)
     else:
-        return False, f"{transport}: goto failed after 3 attempts"
-
-    try:
-        await page.wait_for_load_state("networkidle", timeout=15_000)
-    except Exception:  # noqa: BLE001
-        pass
+        return False, f"{transport}: goto failed after 2 attempts"
 
     field = page.locator(selectors).first
     try:
-        # commit returns before the HTML parses; on slow residential
-        # IPs the field can take most of the goto timeout to render.
-        await field.wait_for(state="visible", timeout=goto_timeout_ms)
+        # ~2/3 of sticky IPs are duds that never finish the stream, so
+        # fail fast (15s) and let the worker retry a fresh session.
+        await field.wait_for(state="visible", timeout=15_000)
     except Exception:  # noqa: BLE001
         return False, f"{transport}: no recovery input found"
+
+    try:
+        await page.wait_for_load_state("networkidle", timeout=8_000)
+    except Exception:  # noqa: BLE001
+        pass
 
     try:
         await field.fill(recipient, timeout=10_000)
@@ -378,7 +375,7 @@ async def _trigger_facebook_sms_otp(
     # confirmation screen). Hint words like "envoy" match the chooser
     # itself, so they must NOT end the wait early.
     chooser_ready = False
-    for _ in range(20):  # ~60s
+    for _ in range(12):  # ~36s
         await asyncio.sleep(3)
         state = await _read_state(page)
         if "captcha" in state:
@@ -415,7 +412,7 @@ async def _trigger_facebook_sms_otp(
             continue
     await _submit(page)
 
-    for _ in range(14):  # ~42s
+    for _ in range(10):  # ~30s
         await asyncio.sleep(3)
         state = await _read_state(page)
         if "captcha" in state:

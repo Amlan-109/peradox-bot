@@ -16,7 +16,11 @@ from peradox.services.messaging import PlaywrightMessagingProvider
 from peradox.services.proxy_check import Gateway, parse_gateway
 
 _CAPTCHA_HINTS = ("captcha",)
-_RETRYABLE_HINTS = ("proxy", "tunnel", "timeout", "timed out", "connection", "chooser", "submit")
+_RETRYABLE_HINTS = (
+    "proxy", "tunnel", "timeout", "timed out", "connection",
+    "chooser", "submit", "recovery input", "goto", "field",
+    "no confirmation", "did not appear",
+)
 
 
 def _sticky_url(gateway: Gateway, geo: GeoProfile) -> str:
@@ -66,7 +70,7 @@ class PlaywrightWorker:
         retryable failures with a fresh sticky session.
         """
         async with self._sem:
-            for _attempt in range(3):
+            for _attempt in range(5):
                 proxy = _sticky_url(self._gateway, self._geo) if self._gateway else None
                 result = await self._provider.send(
                     number,

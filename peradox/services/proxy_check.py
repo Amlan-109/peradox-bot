@@ -14,10 +14,10 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _FORM = re.compile(
-    r"^(?:(?P<user>[^:@\s]+):(?P<pw>[^@\s]*)@)?"
+    r"^(?:https?://)?(?:(?P<user>[^:@\s]+):(?P<pw>[^@\s]*)@)?"
     r"(?P<host>[A-Za-z0-9.\-]+):(?P<port>\d{1,5})$"
 )
-_CRED_FORM = re.compile(r"^(?P<host>[A-Za-z0-9.\-]+):(?P<port>\d{1,5}):(?P<user>[^:\s]+):(?P<pw>[^:\s]*)$")
+_CRED_FORM = re.compile(r"^(?:https?://)?(?P<host>[A-Za-z0-9.\-]+):(?P<port>\d{1,5}):(?P<user>[^:\s]+):(?P<pw>[^:\s]*)$")
 
 SID_TOKEN = "{sid}"
 CC_TOKEN = "{cc}"
