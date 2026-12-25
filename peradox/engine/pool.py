@@ -53,7 +53,9 @@ class Session:
         self._timeout = timeout
         self.sid = sid
         self.proxy_url = gateway.url(sid, geo) if gateway else None
-        self.bucket = Bucket(rate_per_slot)
+        # One number burns 2-3 tokens (identify + initiate sms + whatsapp).
+        # Scale so rate_per_slot is numbers/min, not requests/min.
+        self.bucket = Bucket(rate_per_slot * 3, burst=3)
         self.client: httpx.AsyncClient | None = None
 
     async def open(self) -> None:

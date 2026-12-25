@@ -87,8 +87,14 @@ def parse_proxy(raw: str | None) -> dict | None:
         return None
     cfg = {"server": f"http://{gateway.host}:{gateway.port}"}
     if gateway.user:
-        cfg["username"] = gateway.user.replace(SID_TOKEN, secrets.token_hex(4)).replace(CC_TOKEN, "")
-        cfg["password"] = gateway.password.replace(SID_TOKEN, secrets.token_hex(4)).replace(CC_TOKEN, "")
+        user = gateway.user.replace(SID_TOKEN, secrets.token_hex(4)).replace(CC_TOKEN, "")
+        pw = gateway.password.replace(SID_TOKEN, secrets.token_hex(4)).replace(CC_TOKEN, "")
+        # A "-rotate" username changes IP on every request, breaking the
+        # whole page load; pin one sticky session for the whole send.
+        if "-rotate" in user:
+            user = user.replace("-rotate", f"-session-{secrets.token_hex(4)}", 1)
+        cfg["username"] = user
+        cfg["password"] = pw
     return cfg
 
 

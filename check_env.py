@@ -1,0 +1,17 @@
+from peradox.config import Settings
+
+s = Settings.from_env()
+print("engine:", s.bulk_engine)
+print("provider:", s.sms_provider)
+print("pool_size:", s.pool_size)
+print("rate_per_slot:", s.rate_per_slot)
+print("retry_max:", s.retry_max)
+print("direct_concurrency:", s.direct_concurrency)
+print("http_timeout:", s.http_timeout)
+print("proxy_set:", bool(s.playwright_proxy))
+print("proxy:", s.playwright_proxy[:60] if s.playwright_proxy else "")
+print("bulk_geo:", repr(s.bulk_geo))
+print("max_rows:", s.bulk_max_rows)
+print("bulk_concurrency:", s.bulk_concurrency)
+print("default_transport:", s.default_transport)
+print("default_locale:", s.default_locale)

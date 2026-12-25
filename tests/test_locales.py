@@ -6,8 +6,8 @@ from peradox.locales import LOCALE_CODES, RECOVERY_LOCALES, page_count, resolve_
 
 
 def test_catalogue_size_and_uniqueness() -> None:
-    assert len(RECOVERY_LOCALES) == 76
-    assert len(LOCALE_CODES) == 76
+    assert len(RECOVERY_LOCALES) == 81
+    assert len(LOCALE_CODES) == 81
 
 
 def test_default_locale_present() -> None:

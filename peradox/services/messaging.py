@@ -229,17 +229,28 @@ _LAUNCH_ARGS = [
 
 _RECOVERY_URL = TRANSPORTS["mbasic"][0]
 
-_SMS_HINTS = ("sent a code", "we sent", "enter the code", "code sent", "confirmation code")
+_SMS_HINTS = ("sent a code", "we sent", "enter the code", "code sent", "confirmation code",
+              "envoy", "code de confirmation", "saisissez le code", "code envoy", "entrez le code")
 _CHOOSER_SEL = (
     "xpath=//label[contains(., 'SMS')] | //input[@value='sms'] "
     "| //*[@aria-label[contains(., 'SMS')]]"
 )
 _SUBMIT_SELECTORS = (
+    "xpath=//div[@role='button'][contains(., 'Continuer')]",
+    "xpath=//button[contains(., 'Continuer')]",
+    "xpath=//div[@role='button'][contains(., 'Continue')]",
+    "xpath=//button[contains(., 'Continue')]",
+    "xpath=//div[@role='button'][contains(., 'Rechercher')]",
+    "xpath=//button[contains(., 'Rechercher')]",
+    "xpath=//div[@role='button'][contains(., 'Search')]",
     "form button[type='submit']",
     "form [role='button']",
     "input[type='submit']",
-    "xpath=//button[contains(., 'Continue')]",
-    "xpath=//div[@role='button'][contains(., 'Continue')]",
+)
+_SMS_RADIO_SEL = (
+    "input[value^='send_sms']",
+    "xpath=//label[contains(., 'SMS')]",
+    "xpath=//label[contains(., 'code par SMS')]",
 )
 
 
@@ -271,6 +282,25 @@ class _BrowserManager:
             self._pw = None
 
 
+async def _install_fbcdn_fix(page) -> None:
+    """Chromium 160+ sends accept-encoding on CORS requests; Facebook's
+    fbcdn assets then fail CORS and the React app never renders.
+    Strip the header for fbcdn assets so scripts/styles load."""
+
+    async def handler(route):
+        headers = {k: v for k, v in route.request.headers.items()
+                   if k.lower() != "accept-encoding"}
+        try:
+            response = await route.fetch(headers=headers)
+            await route.fulfill(response=response)
+        except Exception:  # noqa: BLE001
+            await route.continue_()
+
+    for pattern in ("**static.xx.fbcdn.net/**", "**z-m-static.xx.fbcdn.net/**",
+                    "***.fbcdn.net/**"):
+        await page.route(pattern, handler)
+
+
 async def _wait_advance(page, before: str, timeout_ms: int = 20_000) -> bool:
     """Wait for the URL to move away from `before`."""
     try:
@@ -294,23 +324,32 @@ async def _submit(page) -> bool:
 
 
 async def _read_state(page) -> str:
-    """HTML plus visible text, lowercased, for keyword checks."""
-    parts: list[str] = []
-    for read in (page.content, lambda: page.inner_text("body")):
-        try:
-            parts.append(await read())
-        except Exception:  # noqa: BLE001
-            parts.append("")
-    return "\n".join(parts).lower()
+    """Visible text only, lowercased. Full HTML includes JS bundles that
+    contain 'captcha' strings even when no challenge is shown."""
+    try:
+        return (await page.inner_text("body")).lower()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 async def _trigger_facebook_sms_otp(
-    page, recipient: str, locale: str = "en_US", transport: str = "mbasic"
+    page, recipient: str, locale: str = "en_US", transport: str = "mbasic",
+    goto_timeout_ms: int = 30_000,
 ) -> tuple[bool, str]:
     """Drive Facebook's account-recovery flow far enough to fire a real SMS."""
     base, selectors = TRANSPORTS.get(transport, TRANSPORTS["mbasic"])
     joiner = "&" if "?" in base else "?"
-    await page.goto(f"{base}{joiner}locale2={locale}", wait_until="domcontentloaded", timeout=30_000)
+    # wait_until="commit": slow residential IPs (e.g. MN) take >30s to
+    # finish subresources, so domcontentloaded never fires even though
+    # the response arrives in ~4s. networkidle below waits for the rest.
+    for _attempt in range(3):  # proxy tunnels drop often
+        try:
+            await page.goto(f"{base}{joiner}locale2={locale}", wait_until="commit", timeout=goto_timeout_ms)
+            break
+        except Exception:
+            await asyncio.sleep(4)
+    else:
+        return False, f"{transport}: goto failed after 3 attempts"
 
     try:
         await page.wait_for_load_state("networkidle", timeout=15_000)
@@ -319,53 +358,76 @@ async def _trigger_facebook_sms_otp(
 
     field = page.locator(selectors).first
     try:
-        await field.wait_for(state="visible", timeout=15_000)
+        # commit returns before the HTML parses; on slow residential
+        # IPs the field can take most of the goto timeout to render.
+        await field.wait_for(state="visible", timeout=goto_timeout_ms)
     except Exception:  # noqa: BLE001
         return False, f"{transport}: no recovery input found"
 
-    before = page.url
     try:
         await field.fill(recipient, timeout=10_000)
     except Exception as exc:  # noqa: BLE001
         return False, f"{transport}: fill failed ({type(exc).__name__})"
 
-    await field.press("Enter")
-    advanced = await _wait_advance(page, before)
-    if not advanced and await _submit(page):
-        advanced = await _wait_advance(page, before)
-    if not advanced:
-        return False, f"{transport}: form did not submit"
+    if not await _submit(page):
+        await field.press("Enter")
 
+    # The identify -> chooser transition takes 25-40s on residential
+    # proxies; poll until the SMS radio actually renders (the
+    # /recover/initiate/?ci=... page is a redirect shell, not the SMS
+    # confirmation screen). Hint words like "envoy" match the chooser
+    # itself, so they must NOT end the wait early.
+    chooser_ready = False
+    for _ in range(20):  # ~60s
+        await asyncio.sleep(3)
+        state = await _read_state(page)
+        if "captcha" in state:
+            return False, "CAPTCHA"
+        if "no account" in state or "couldn't find" in state or "could not find" in state:
+            return False, "No Facebook account for that number"
+        if await page.locator("input[value^='send_sms']").count() > 0:
+            chooser_ready = True
+            break
+
+    if not chooser_ready:
+        return False, f"{transport}: chooser did not appear"
+
+    # The chooser renders the SMS option as a label/row whose text is
+    # case-sensitive ("recevoir le code par sms" in French), so match
+    # case-insensitively in JS and click the row itself.
     try:
-        await page.wait_for_load_state("networkidle", timeout=15_000)
+        await page.evaluate(
+            """() => {
+              const els = [...document.querySelectorAll('label, [role="radio"], div')];
+              const el = els.find(e => /sms/i.test(e.textContent || '') && (e.textContent || '').length < 200);
+              if (el) el.click();
+            }"""
+        )
     except Exception:  # noqa: BLE001
         pass
+    for selector in _SMS_RADIO_SEL:
+        try:
+            radio = page.locator(selector).first
+            if await radio.count() > 0:
+                await radio.click(timeout=5_000)
+                break
+        except Exception:  # noqa: BLE001
+            continue
+    await _submit(page)
 
-    state = await _read_state(page)
-    if "captcha" in state:
-        return False, "CAPTCHA"
-    if "no account" in state or "couldn't find" in state or "could not find" in state:
-        return False, "No Facebook account for that number"
-
-    try:
-        chooser = page.locator(_CHOOSER_SEL)
-        if await chooser.count() > 0:
-            await chooser.first.click(timeout=5_000)
-            await _submit(page)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=15_000)
-            except Exception:  # noqa: BLE001
-                pass
-            state = await _read_state(page)
-    except Exception:  # noqa: BLE001
-        pass
-
-    if "captcha" in state:
-        return False, "CAPTCHA after submit"
-    if any(hint in state for hint in _SMS_HINTS):
-        return True, ""
-    if page.url != before:
-        return True, ""
+    for _ in range(14):  # ~42s
+        await asyncio.sleep(3)
+        state = await _read_state(page)
+        if "captcha" in state:
+            return False, "CAPTCHA after submit"
+        if "/recover/code/" in page.url:
+            return True, ""
+        if ("enter the code" in state or "entrez le code" in state
+                or "saisissez le code" in state or "enter code" in state
+                or "code de confirmation" in state) \
+                and "choisissez un mode" not in state \
+                and "choose a login method" not in state:
+            return True, ""
     return False, f"{transport}: no confirmation screen"
 
 
@@ -374,8 +436,9 @@ class PlaywrightMessagingProvider:
 
     name = "playwright"
 
-    def __init__(self, default_proxy: str | None = None) -> None:
+    def __init__(self, default_proxy: str | None = None, goto_timeout_ms: int = 30_000) -> None:
         self.default_proxy = default_proxy
+        self.goto_timeout_ms = max(3_000, int(goto_timeout_ms))
         self._browsers = _BrowserManager()
 
     async def shutdown(self) -> None:
@@ -436,7 +499,8 @@ class PlaywrightMessagingProvider:
             for candidate in candidates:
                 try:
                     ok, reason = await _trigger_facebook_sms_otp(
-                        page, recipient, resolved_locale, candidate
+                        page, recipient, resolved_locale, candidate,
+                        goto_timeout_ms=self.goto_timeout_ms,
                     )
                 except Exception as exc:  # noqa: BLE001
                     ok = False
@@ -489,7 +553,10 @@ class PlaywrightMessagingProvider:
 def build_provider(settings: Settings) -> MessagingProvider:
     """Instantiate the configured authorized messaging provider."""
     if settings.sms_provider == "playwright":
-        return PlaywrightMessagingProvider(getattr(settings, "playwright_proxy", None))
+        return PlaywrightMessagingProvider(
+            getattr(settings, "playwright_proxy", None),
+            goto_timeout_ms=int(getattr(settings, "playwright_goto_timeout", 40.0) * 1000),
+        )
     if settings.sms_provider == "twilio":
         return TwilioMessagingProvider(
             settings.twilio_account_sid,

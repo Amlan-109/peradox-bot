@@ -20,7 +20,10 @@ RECOVERY_LOCALES: tuple[tuple[str, str, str], ...] = (
     ("ne_NP", "नेपाली", "🇳🇵"), ("tr_TR", "Türkçe", "🇹🇷"),
     ("pt_BR", "Português (BR)", "🇧🇷"), ("pt_PT", "Português (PT)", "🇵🇹"),
     ("es_ES", "Español (ES)", "🇪🇸"), ("es_LA", "Español (LatAm)", "🌎"),
-    ("fr_FR", "Français", "🇫🇷"), ("de_DE", "Deutsch", "🇩🇪"),
+    ("fr_FR", "Français", "🇫🇷"), ("fr_ML", "Français (Mali)", "🇲🇱"),
+    ("fr_CI", "Français (Côte d'Ivoire)", "🇨🇮"), ("fr_SN", "Français (Sénégal)", "🇸🇳"),
+    ("fr_DZ", "Français (Algérie)", "🇩🇿"), ("fr_MA", "Français (Maroc)", "🇲🇦"),
+    ("de_DE", "Deutsch", "🇩🇪"),
     ("it_IT", "Italiano", "🇮🇹"), ("nl_NL", "Nederlands", "🇳🇱"),
     ("pl_PL", "Polski", "🇵🇱"), ("ru_RU", "Русский", "🇷🇺"),
     ("uk_UA", "Українська", "🇺🇦"), ("ro_RO", "Română", "🇷🇴"),
@@ -55,7 +58,7 @@ PER_PAGE = 12
 def resolve_locale(mode: str, chosen: str | None) -> str:
     if mode == "random":
         return secrets.choice(_LOCALE_TUPLE)
-    if mode == "custom" and chosen in LOCALE_CODES:
+    if chosen in LOCALE_CODES:
         return chosen
     return DEFAULT_LOCALE
 

@@ -22,8 +22,8 @@ _NO_ACCOUNT = re.compile(
 _CONFIRMED = re.compile(r"sent a code|we sent|enter the code|code sent|confirmation code")
 _MASKED = re.compile(r"(\+\d[\d\s\u2022*]{5,}\d|[\w.+-]+@[\w.-]+\.[a-z]{2,})", re.I)
 
-RETRYABLE = frozenset({"RATE_LIMITED", "PROXY_FAIL", "UNKNOWN"})
-TERMINAL = frozenset({"OK_SMS", "NO_ACCOUNT", "CHECKPOINT", "2FA"})
+RETRYABLE = frozenset({"RATE_LIMITED", "PROXY_FAIL", "UNKNOWN", "CAPTCHA"})
+TERMINAL = frozenset({"OK_SMS", "NO_ACCOUNT", "CHECKPOINT", "2FA", "CAPTCHA"})
 RM_ORDER = ("sms", "whatsapp")
 
 
