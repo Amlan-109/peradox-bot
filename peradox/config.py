@@ -71,6 +71,7 @@ PLANS_BY_CODE: dict[str, Plan] = {plan.code: plan for plan in PLANS}
 DEFAULT_PLAN_CODE = "7d"
 
 BULK_ENGINES = frozenset({"http", "playwright"})
+POOL_MODES = frozenset({"per_number", "fixed"})
 
 
 @dataclass(frozen=True)
@@ -100,17 +101,21 @@ class Settings:
     custom_sms_webhook_token: str
     require_opt_in: bool
     rate_limit_per_minute: int
-    fernet_key: str = ""
-    bulk_engine: str = "http"
-    pool_size: int = 250
-    rate_per_slot: int = 8
-    retry_max: int = 1
-    progress_ms: int = 2500
-    max_active_per_user: int = 1
-    direct_concurrency: int = 8
-    bulk_geo: str = ""
-    http_timeout: float = 15.0
-    inflight_ttl: int = 300
+    fernet_key: str
+    bulk_engine: str
+    pool_mode: str
+    max_inflight: int
+    warm_sessions: bool
+    stop_min_done: int
+    pool_size: int
+    rate_per_slot: int
+    retry_max: int
+    progress_ms: int
+    max_active_per_user: int
+    direct_concurrency: int
+    bulk_geo: str
+    http_timeout: float
+    inflight_ttl: int
     playwright_proxy: str = ""
     admin_contact_2: str = "@SOAIBISLAM07"
     default_locale: str = "en_US"
@@ -151,6 +156,10 @@ class Settings:
         if engine not in BULK_ENGINES:
             engine = "http"
 
+        pool_mode = os.getenv("POOL_MODE", "per_number").strip().lower()
+        if pool_mode not in POOL_MODES:
+            pool_mode = "per_number"
+
         fernet_key = os.getenv("FERNET_KEY", "").strip() or _derive_fernet_key(bot_token)
 
         return cls(
@@ -182,24 +191,28 @@ class Settings:
             rate_limit_per_minute=max(1, int(os.getenv("RATE_LIMIT_PER_MINUTE", "600"))),
             fernet_key=fernet_key,
             bulk_engine=engine,
-            pool_size=max(1, min(1000, int(os.getenv("POOL_SIZE", "200")))),
-            rate_per_slot=max(1, min(120, int(os.getenv("RATE_PER_SLOT", "1")))),
-            retry_max=max(0, min(5, int(os.getenv("RETRY_MAX", "2")))),
+            pool_mode=pool_mode,
+            max_inflight=max(1, min(500, int(os.getenv("MAX_INFLIGHT", "40")))),
+            warm_sessions=_parse_bool(os.getenv("WARM_SESSIONS"), default=True),
+            stop_min_done=max(5, int(os.getenv("STOP_MIN_DONE", "20"))),
+            pool_size=max(1, min(1000, int(os.getenv("POOL_SIZE", "250")))),
+            rate_per_slot=max(1, min(120, int(os.getenv("RATE_PER_SLOT", "8")))),
+            retry_max=max(0, min(5, int(os.getenv("RETRY_MAX", "1")))),
             progress_ms=max(1000, int(os.getenv("PROGRESS_MS", "2500"))),
             max_active_per_user=max(1, int(os.getenv("MAX_ACTIVE_PER_USER", "1"))),
             direct_concurrency=max(1, min(20, int(os.getenv("DIRECT_CONCURRENCY", "8")))),
-            bulk_geo=os.getenv("BULK_GEO", "ML").strip().upper(),
+            bulk_geo=os.getenv("BULK_GEO", "").strip().upper(),
             http_timeout=max(5.0, float(os.getenv("HTTP_TIMEOUT", "15"))),
             inflight_ttl=max(60, int(os.getenv("INFLIGHT_TTL", "300"))),
             playwright_proxy=os.getenv("PLAYWRIGHT_PROXY", "").strip(),
             playwright_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_TIMEOUT", "60"))),
             playwright_goto_timeout=max(3.0, float(os.getenv("PLAYWRIGHT_GOTO_TIMEOUT", "40"))),
-            default_locale=os.getenv("DEFAULT_LOCALE", "fr_ML").strip() or "fr_ML",
+            default_locale=os.getenv("DEFAULT_LOCALE", "en_US").strip() or "en_US",
             default_locale_mode=os.getenv("DEFAULT_LOCALE_MODE", "normal").strip(),
-            default_transport=os.getenv("DEFAULT_TRANSPORT", "official").strip(),
+            default_transport=os.getenv("DEFAULT_TRANSPORT", "mbasic").strip(),
             bulk_max_rows=max(1, int(os.getenv("BULK_MAX_ROWS", "3000"))),
             bulk_max_bytes=max(1024, int(os.getenv("BULK_MAX_BYTES", "2097152"))),
-            bulk_concurrency=max(1, min(60, int(os.getenv("BULK_CONCURRENCY", "20")))),
+            bulk_concurrency=max(1, min(60, int(os.getenv("BULK_CONCURRENCY", "30")))),
             context_reuse=max(1, int(os.getenv("PLAYWRIGHT_CONTEXT_REUSE", "100"))),
             channel_bonus=max(0, int(os.getenv("CHANNEL_BONUS", "25"))),
             gift_key_code=os.getenv("GIFT_KEY_CODE", "").strip().upper(),

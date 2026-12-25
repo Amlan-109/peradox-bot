@@ -1,4 +1,5 @@
-import importlib, traceback
+import importlib
+import traceback
 
 MODULES = [
     "peradox.config",
@@ -9,6 +10,7 @@ MODULES = [
     "peradox.engine.normalize",
     "peradox.engine.pool",
     "peradox.engine.trigger",
+    "peradox.engine.playwright_worker",
     "peradox.engine.batch",
     "peradox.engine",
     "peradox.handlers.bulk",

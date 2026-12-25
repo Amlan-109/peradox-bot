@@ -1,4 +1,9 @@
-"""Sticky session pool. One warm cookie jar and one bucket per egress IP."""
+"""Session pool. One identity per number, or a fixed pool, both capped.
+
+`per_number` mode builds a fresh IP and cookie jar for every number and burns
+it after use. `fixed` mode recycles `POOL_SIZE` identities instead. Either way
+only `MAX_INFLIGHT` sessions are ever live, because gateways cap sockets.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +17,8 @@ import httpx
 
 from peradox.engine.geo import GeoProfile
 
-WARM_URL = "https://m.facebook.com/login/identify/?ctx=recover"
+# Light warm page: sets `datr` for a few KB instead of ~40KB of full HTML.
+WARM_URL = "https://mbasic.facebook.com/login/identify/?ctx=recover"
 
 _UA = (
     "Mozilla/5.0 (Linux; Android 14; SM-A536B) AppleWebKit/537.36 "
@@ -23,7 +29,7 @@ _UA = (
 class Bucket:
     """Per-session token bucket, requests per minute."""
 
-    def __init__(self, rate_per_min: int, burst: int = 2) -> None:
+    def __init__(self, rate_per_min: int, burst: int = 3) -> None:
         self.rate = max(1, rate_per_min) / 60.0
         self.burst = max(1, burst)
         self.tokens = float(self.burst)
@@ -41,7 +47,10 @@ class Bucket:
 
 
 class Session:
-    """One sticky egress identity: its own IP, cookie jar, and rate bucket."""
+    """One egress identity: its own IP, cookie jar, and rate bucket.
+
+    Always used by one number at a time, so jars never interleave.
+    """
 
     __slots__ = ("sid", "proxy_url", "bucket", "geo", "_gateway", "_timeout", "client")
 
@@ -53,15 +62,13 @@ class Session:
         self._timeout = timeout
         self.sid = sid
         self.proxy_url = gateway.url(sid, geo) if gateway else None
-        # One number burns 2-3 tokens (identify + initiate sms + whatsapp).
-        # Scale so rate_per_slot is numbers/min, not requests/min.
         self.bucket = Bucket(rate_per_slot * 3, burst=3)
         self.client: httpx.AsyncClient | None = None
 
-    async def open(self) -> None:
-        """Build the jar and warm it so `datr` exists before any number."""
+    async def open(self, warm: bool = True) -> None:
         await self._make_client()
-        await self.warm()
+        if warm:
+            await self.warm()
 
     async def _make_client(self) -> None:
         if self.client is not None:
@@ -90,13 +97,9 @@ class Session:
             pass
 
     async def rotate(self) -> None:
-        """Burn the IP after a throttle. New sid, new jar, re-warmed."""
-        if self._gateway is None:
-            await self._make_client()
-            await self.warm()
-            return
-        self.sid = new_sid()
-        self.proxy_url = self._gateway.url(self.sid, self.geo)
+        if self._gateway is not None:
+            self.sid = new_sid()
+            self.proxy_url = self._gateway.url(self.sid, self.geo)
         await self._make_client()
         await self.warm()
 
@@ -114,10 +117,10 @@ def new_sid() -> str:
 
 
 class ProxyPool:
-    """Sticky sessions with a hard concurrency of one per IP.
+    """Bounded session factory.
 
-    A rotating gateway yields `size` sessions. A static proxy yields one session
-    with a wider semaphore, because there is only one IP to share.
+    per_number: a new identity per acquire(), closed on release().
+    fixed: `size` recycled identities, each one request at a time.
     """
 
     def __init__(
@@ -128,63 +131,109 @@ class ProxyPool:
         rate_per_slot: int,
         direct_concurrency: int,
         timeout: float = 15.0,
+        mode: str = "per_number",
+        max_inflight: int = 40,
+        warm: bool = True,
     ) -> None:
         self.gateway = gateway
         self.geo = geo
         self._timeout = timeout
-        if gateway is None:
-            self._width = max(1, direct_concurrency)
-            self._sessions = [Session(None, "direct", geo, rate_per_slot * self._width, timeout)]
-        elif gateway.sticky:
-            self._width = 1
-            self._sessions = [
-                Session(gateway, new_sid(), geo, rate_per_slot, timeout) for _ in range(size)
-            ]
-        else:
-            self._width = max(1, min(direct_concurrency, size))
-            self._sessions = [Session(gateway, "static", geo, rate_per_slot * self._width, timeout)]
-        self._sems = [asyncio.Semaphore(self._width) for _ in self._sessions]
-        self._load = [0] * len(self._sessions)
+        self._rate = rate_per_slot
+        self._warm = warm
+        self._mode = mode if gateway is not None else "fixed"
+        self._inflight = asyncio.Semaphore(max(1, max_inflight))
+        self._lock = asyncio.Lock()
+        self._live: dict[int, Session] = {}
+        self._next = 0
         self._open = False
+        self._fixed: list[Session] = []
+        self._sems: list[asyncio.Semaphore] = []
+
+        if self._mode == "fixed":
+            count = (
+                max(1, min(direct_concurrency, size))
+                if gateway is not None
+                else max(1, direct_concurrency)
+            )
+            sid = "static" if gateway is not None else "direct"
+            self._fixed = [
+                Session(gateway, sid, geo, rate_per_slot, timeout) for _ in range(count)
+            ]
+            self._sems = [asyncio.Semaphore(1) for _ in self._fixed]
+
+        # Worker count. Per-number mode is capped by MAX_INFLIGHT, not by
+        # the number list, so this is fixed for the life of the batch.
+        self.width = (
+            len(self._fixed) if self._mode == "fixed" else max(1, max_inflight)
+        )
 
     @property
     def concurrency(self) -> int:
-        return len(self._sessions) * self._width
+        return self.width
 
     @property
     def sticky(self) -> bool:
         return bool(self.gateway and self.gateway.sticky)
 
+    @property
+    def mode(self) -> str:
+        return self._mode
+
     async def open(self) -> None:
         if self._open:
             return
-        await asyncio.gather(*(s.open() for s in self._sessions), return_exceptions=True)
         self._open = True
+        if self._mode == "fixed":
+            await asyncio.gather(
+                *(s.open(self._warm) for s in self._fixed), return_exceptions=True
+            )
 
     async def close(self) -> None:
         self._open = False
-        await asyncio.gather(*(s.close() for s in self._sessions), return_exceptions=True)
+        sessions = list(self._fixed) + list(self._live.values())
+        self._live.clear()
+        await asyncio.gather(*(s.close() for s in sessions), return_exceptions=True)
 
     async def acquire(self) -> tuple[int, Session]:
-        """Block until some session has a free slot. Prefers the least loaded."""
-        order = list(range(len(self._sessions)))
-        random.shuffle(order)
-        for index in order:
-            if not self._sems[index].locked():
-                await self._sems[index].acquire()
-                self._load[index] += 1
-                return index, self._sessions[index]
-        index = min(order, key=lambda i: self._load[i])
-        await self._sems[index].acquire()
-        self._load[index] += 1
-        return index, self._sessions[index]
+        await self._inflight.acquire()
 
-    def release(self, index: int) -> None:
-        self._load[index] = max(0, self._load[index] - 1)
+        if self._mode == "fixed":
+            order = list(range(len(self._fixed)))
+            random.shuffle(order)
+            for index in order:
+                if not self._sems[index].locked():
+                    await self._sems[index].acquire()
+                    return index, self._fixed[index]
+            index = order[0]
+            await self._sems[index].acquire()
+            return index, self._fixed[index]
+
+        async with self._lock:
+            index = self._next
+            self._next += 1
+        session = Session(self.gateway, new_sid(), self.geo, self._rate, self._timeout)
+        self._live[index] = session
         try:
-            self._sems[index].release()
-        except ValueError:
-            pass
+            await session.open(self._warm)
+        except Exception:  # noqa: BLE001
+            self._live.pop(index, None)
+            self._inflight.release()
+            raise
+        return index, session
+
+    async def release(self, index: int) -> None:
+        if self._mode == "fixed":
+            try:
+                self._sems[index].release()
+            except ValueError:
+                pass
+            self._inflight.release()
+            return
+
+        session = self._live.pop(index, None)
+        if session is not None:
+            await session.close()
+        self._inflight.release()
 
 
 def build_proxy_url(gateway, sid: str, geo: GeoProfile) -> str:

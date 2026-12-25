@@ -1,13 +1,14 @@
-"""Playwright bulk worker: one browser, one sticky session per number.
+"""Playwright bulk worker: one browser, fresh sticky session per number.
 
-The HTTP trigger chain (engine/trigger.py) gets HTTP 400 from Facebook, so
-bulk runs through a real Chromium. Each number gets a fresh sticky proxy
-session (one IP per number, then burn it), transport=official, no fallback.
+The HTTP trigger chain gets HTTP 400 from Facebook on some routes, so this
+engine exists as a Chromium fallback. Each number gets its own sticky proxy
+session, transport=official, no transport fallback.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 import secrets
 
 from peradox.engine.geo import GEO, NEUTRAL, GeoProfile
@@ -21,15 +22,12 @@ _RETRYABLE_HINTS = (
     "chooser", "submit", "recovery input", "goto", "field",
     "no confirmation", "did not appear",
 )
+_MAX_ATTEMPTS = 3
 
 
 def _sticky_url(gateway: Gateway, geo: GeoProfile) -> str:
-    """Fresh sticky URL for one number: {sid}/{cc} substituted, and a
-    '-rotate' username pinned to '-session-<id>' so the whole page load
-    stays on one IP. Templates that hardcode '-country-XX' are rewritten
-    to the geo's country so a Mali template works for any region."""
+    """Fresh sticky URL for one number, with the country forced to the geo."""
     url = gateway.url(new_sid(), geo)
-    import re
     if geo.proxy_cc:
         url = re.sub(r"-country-[a-z]{2}", f"-country-{geo.proxy_cc}", url, count=1)
     if "-rotate" in url:
@@ -52,7 +50,9 @@ class PlaywrightWorker:
         self._locale = locale
         self._geo = GEO.get(geo_region.upper(), NEUTRAL) if geo_region else NEUTRAL
         self._sem = asyncio.Semaphore(max(1, concurrency))
-        self._provider = PlaywrightMessagingProvider(proxy_template, goto_timeout_ms=goto_timeout_ms)
+        self._provider = PlaywrightMessagingProvider(
+            proxy_template, goto_timeout_ms=goto_timeout_ms
+        )
 
     async def __aenter__(self) -> "PlaywrightWorker":
         return self
@@ -66,11 +66,11 @@ class PlaywrightWorker:
     async def send(self, number: str) -> str:
         """Run one number. Returns an Outcome state string.
 
-        Dud sticky IPs (~40% of picks) fail the whole load, so retry
-        retryable failures with a fresh sticky session.
+        Dud sticky IPs are common, so retryable failures get a fresh IP here.
+        `batch` does not retry this engine, so this is the only retry layer.
         """
         async with self._sem:
-            for _attempt in range(5):
+            for _attempt in range(_MAX_ATTEMPTS):
                 proxy = _sticky_url(self._gateway, self._geo) if self._gateway else None
                 result = await self._provider.send(
                     number,
@@ -88,14 +88,12 @@ class PlaywrightWorker:
                 if "no facebook account" in err or "no account" in err:
                     return "NO_ACCOUNT"
                 if any(h in err for h in _RETRYABLE_HINTS):
-                    continue  # fresh sticky IP next attempt
+                    continue
                 return "UNKNOWN"
             return "PROXY_FAIL"
 
     async def run_all(self, numbers: list[str]) -> list[str]:
-        """Send every number concurrently (bounded by the semaphore)."""
         results = await asyncio.gather(
-            *(self.send(n) for n in numbers),
-            return_exceptions=True,
+            *(self.send(n) for n in numbers), return_exceptions=True
         )
         return [r if isinstance(r, str) else "UNKNOWN" for r in results]
